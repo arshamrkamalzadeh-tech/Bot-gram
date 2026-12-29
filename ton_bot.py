@@ -1,4 +1,4 @@
-"""ربات فروش TON با پرداخت کارت‌به‌کارت و تأیید ادمین.
+"""SkyTon — ربات فروش TON با پرداخت کارت‌به‌کارت و تأیید ادمین.
 pip install "python-telegram-bot>=21,<23" "tonutils>=2,<3" python-dotenv
 
 .env: BOT_TOKEN, ADMIN_ID, MNEMONIC, CARD_INFO, SUPPORT (مثلاً @my_support),
@@ -8,7 +8,7 @@ MARKUP_PERCENT, NOBITEX_SYMBOL
 همه چیز با دکمه است؛ ادمین دکمه‌ی «پنل ادمین» را در منو می‌بیند.
 مقادیر .env فقط پیش‌فرض‌اند؛ بعداً از پنل تغییر می‌کنند.
 """
-import asyncio, inspect, logging, os, sqlite3, time
+import asyncio, html, inspect, logging, os, re, sqlite3, time
 from decimal import Decimal, InvalidOperation
 
 import httpx
@@ -35,11 +35,12 @@ DEFAULTS = {  # قابل تغییر از پنل ادمین
     "markup": os.getenv("MARKUP_PERCENT", "7"),
     "card": os.environ["CARD_INFO"],
     "support": os.environ["SUPPORT"],
+    "holder": os.getenv("CARD_HOLDER", "رهام کمالزاده"),
     "min": os.getenv("MIN_TON", "1"),
     "max": os.getenv("MAX_TON", "20"),
 }
 LABELS = {"markup": "درصد سود", "card": "شماره کارت و نام صاحب کارت",
-          "support": "آیدی پشتیبانی", "min": "حداقل خرید", "max": "حداکثر خرید"}
+          "support": "آیدی پشتیبانی", "holder": "نام صاحب کارت", "min": "حداقل خرید", "max": "حداکثر خرید"}
 cache = {"at": 0.0, "price": 0}
 
 # ---------- اتصال به Turso از طریق HTTP ----------
@@ -151,6 +152,53 @@ async def price():
     return value
 
 
+SHOP = "SkyTon"
+
+
+def B(label, data=None, style=None, url=None):
+    """دکمه‌ی شیشه‌ای رنگی: success سبز، primary آبی، danger قرمز."""
+    return Btn(label, callback_data=data, url=url,
+               api_kwargs={"style": style} if style else None)
+
+
+def esc(value):
+    return html.escape(str(value))
+
+
+def explorer(path):
+    return f"https://{'testnet.' if TESTNET else ''}tonviewer.com/{path}"
+
+
+async def tx_hash(message_hash):
+    """هش تراکنش واقعی را از روی هش پیام پیدا می‌کند؛ اگر نشد None."""
+    base = f"https://{'testnet.' if TESTNET else ''}tonapi.io"
+    for _ in range(6):
+        try:
+            async with httpx.AsyncClient(timeout=10) as http:
+                r = await http.get(f"{base}/v2/blockchain/messages/{message_hash}/transaction")
+            if r.status_code == 200:
+                return r.json()["hash"]
+        except Exception:
+            logging.warning("tx lookup failed", exc_info=True)
+        await asyncio.sleep(3)
+    return None
+
+
+async def notify_sent(bot, chat, oid, amount, address, tx, extra=""):
+    """رسید واریز با دکمه‌ی مشاهده‌ی تراکنش."""
+    if tx:
+        link = B("🔎 مـشـاهـده تـراکـنـش", url=explorer(f"transaction/{tx}"), style="primary")
+    else:
+        link = B("👛 مـشـاهـده کـیـف پـول", url=explorer(address), style="primary")
+    body = (f"✅ <b>واریز موفق | {SHOP}</b>\n━━━━━━━━━━━━━━━\n"
+            f"🧾 سفارش: <code>#{oid}</code>\n💎 مقدار: <b>{esc(amount)} GRAM</b>\n"
+            f"👛 مقصد:\n<code>{esc(address)}</code>\n")
+    if tx:
+        body += f"🔗 هش تراکنش:\n<code>{esc(tx)}</code>\n"
+    body += f"━━━━━━━━━━━━━━━\n{extra or 'از خرید شما ممنونیم 🌟'}"
+    await tell(bot, chat, body, parse_mode="HTML", reply_markup=Kb([[link]]))
+
+
 def nano(amount):
     return int(Decimal(amount) * 10**9)
 
@@ -173,12 +221,12 @@ def reserved(uid):
 
 def buttons(oid, status):
     if status == "review":
-        rows = [[Btn("✅ تأیید و ارسال", callback_data=f"ok:{oid}"),
-                 Btn("❌ رد", callback_data=f"no:{oid}")]]
+        rows = [[B("✅ تأیید و ارسال", f"ok:{oid}", "success"),
+                 B("❌ رد", f"no:{oid}", "danger")]]
     else:  # check: نتیجه‌ی ارسال معلوم نیست
-        rows = [[Btn("✔️ ارسال شده بود", callback_data=f"done:{oid}")],
-                [Btn("🔁 ارسال دوباره", callback_data=f"ask:{oid}")],
-                [Btn("❌ رد", callback_data=f"no:{oid}")]]
+        rows = [[B("✔️ ارسال شده بود", f"done:{oid}", "success")],
+                [B("🔁 ارسال دوباره", f"ask:{oid}", "primary")],
+                [B("❌ رد", f"no:{oid}", "danger")]]
     return Kb(rows)
 
 
@@ -214,21 +262,23 @@ async def show_order(bot, oid):
 
 
 def menu(uid):
-    rows = [[Btn("🛒 خرید GRAM", callback_data="m:buy")],
-            [Btn("💬 پشتیبانی", callback_data="m:support")]]
+    rows = [[B("🛒 خـریـد مـحـصـول", "m:shop", "success")],
+            [B("📞 پـشـتـیـبـانـی", "m:support", "primary")]]
     if uid == ADMIN:
-        rows.append([Btn("⚙️ پنل ادمین", callback_data="m:admin")])
+        rows.append([B("⚙️ پـنـل ادمـیـن", "m:admin")])
     return Kb(rows)
 
 
-HOME = [Btn("🏠 منوی اصلی", callback_data="m:home")]
-CANCEL = Kb([[Btn("❌ انصراف", callback_data="m:home")]])
-
-
+HOME = [B("🔙 بــرگـشـت", "m:home")]
+CANCEL = Kb([[B("❌ انـصـراف", "m:home", "danger")]])
+WELCOME = (f"🌟 <b>به {SHOP} خوش آمدید!</b> 🌟\n\n"
+           "💎 خرید تون (GRAM) با تحویل سریع به کیف پول شخصی شما 🚀\n"
+           "🔎 بعد از واریز، لینک تراکنش برایتان ارسال می‌شود.\n\n"
+           "🔻 از منوی زیر انتخاب کنید:")
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
     c.user_data.clear()
     await u.effective_message.reply_text(
-        "سلام 👋 از دکمه‌ها استفاده کن.", reply_markup=menu(u.effective_user.id))
+        WELCOME, parse_mode="HTML", reply_markup=menu(u.effective_user.id))
 
 
 async def menu_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -237,33 +287,40 @@ async def menu_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     key, uid = q.data.split(":")[1], q.from_user.id
     reply = u.effective_message.reply_text
     c.user_data.clear()
-    if key == "support":
-        return await reply(f"پشتیبانی: {cfg('support')}", reply_markup=Kb([HOME]))
     if key == "admin" and uid == ADMIN:
         body, keys = panel()
         return await reply(body, reply_markup=keys)
+    if key == "support":
+        return await reply(f"📞 <b>پشتیبانی {SHOP}</b>\n\n{esc(cfg('support'))}",
+                           parse_mode="HTML", reply_markup=Kb([HOME]))
+    if key == "shop":
+        return await reply(
+            "💎 <b>خرید رمز ارز</b>\n\n🔻 ارز مورد نظر را انتخاب کنید:", parse_mode="HTML",
+            reply_markup=Kb([[B("💎 خـریـد ارز تـون (GRAM)", "m:buy", "primary")], HOME]))
     if key == "buy":
         now = await price()
         if not now:
-            return await reply(f"فروش فعلاً بسته است.\nپشتیبانی: {cfg('support')}",
+            return await reply(f"⛔️ فروش فعلاً بسته است.\nپشتیبانی: {cfg('support')}",
                                reply_markup=Kb([HOME]))
         c.user_data["buy"] = True
         return await reply(
-            f"قیمت هر GRAM: {now:,} تومان\n"
-            f"چند GRAM می‌خواهی؟ ({cfg('min')} تا {cfg('max')})", reply_markup=CANCEL)
-    await reply("منوی اصلی:", reply_markup=menu(uid))
+            f"💎 <b>تون‌کوین (GRAM) — کیف پول شخصی</b>\n\n"
+            f"💰 قیمت هر واحد: <b>{now:,}</b> تومان\n"
+            f"🔢 حداقل: {cfg('min')} | حداکثر: {cfg('max')}\n\n"
+            "✍️ مقدار مورد نظر را ارسال کنید:", parse_mode="HTML", reply_markup=CANCEL)
+    await reply(WELCOME, parse_mode="HTML", reply_markup=menu(uid))
 
 
 def panel():
     on = cfg("sale") != "off"
     info = "\n".join(f"{LABELS[k]}: {cfg(k)}" for k in LABELS)
-    keys = [[Btn(f"✏️ {LABELS[k]}", callback_data=f"adm:{k}")] for k in LABELS]
-    keys.append([Btn("⛔️ بستن فروش" if on else "✅ باز کردن فروش",
-                     callback_data=f"adm:{'off' if on else 'on'}")])
-    keys.append([Btn("📋 سفارش‌های باز", callback_data="adm:pending"),
-                 Btn("👛 موجودی کیف پول", callback_data="adm:wallet")])
+    keys = [[B(f"✏️ {LABELS[k]}", f"adm:{k}", "primary")] for k in LABELS]
+    keys.append([B("⛔️ بستن فروش" if on else "✅ باز کردن فروش",
+                   f"adm:{'off' if on else 'on'}", "danger" if on else "success")])
+    keys.append([B("📋 سفارش‌های باز", "adm:pending", "success"),
+                 B("👛 موجودی کیف پول", "adm:wallet", "success")])
     keys.append(HOME)
-    return f"⚙️ پنل ادمین\nفروش: {'باز' if on else 'بسته'}\n\n{info}", Kb(keys)
+    return f"⚙️ پنل ادمین {SHOP}\nفروش: {'باز' if on else 'بسته'}\n\n{info}", Kb(keys)
 
 
 async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -276,7 +333,7 @@ async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if key in LABELS:
         c.user_data["edit"] = key
         return await tell(c.bot, ADMIN, f"مقدار جدید «{LABELS[key]}» را بفرست.",
-                          reply_markup=Kb([[Btn("❌ لغو", callback_data="m:admin")]]))
+                          reply_markup=Kb([[B("❌ لغو", "m:admin", "danger")]]))
     if key == "pending":
         return await show_pending(c.bot)
     if key == "wallet":
@@ -310,12 +367,12 @@ async def set_value(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
             value = f"{number.quantize(Decimal('0.01')).normalize():f}"
         elif key == "card" and (sum(ch.isdigit() for ch in value) < 16 or len(value) > 200):
             raise InvalidOperation
-        elif key == "support" and len(value) > 64:
+        elif key in ("support", "holder") and len(value) > 64:
             raise InvalidOperation
     except InvalidOperation:
         return await u.message.reply_text(
             "مقدار نامعتبر است. دوباره بفرست.",
-            reply_markup=Kb([[Btn("❌ لغو", callback_data="m:admin")]]))
+            reply_markup=Kb([[B("❌ لغو", "m:admin", "danger")]]))
     save(key, value)
     c.user_data.clear()
     body, keys = panel()
@@ -362,8 +419,8 @@ async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await u.message.reply_text(
             "اگر کیف پولت ممو (Memo / Comment) دارد، دقیق همان را بفرست.\n"
             "⚠️ برای صرافی‌ها معمولاً لازم است و بدون آن واریز گم می‌شود.",
-            reply_markup=Kb([[Btn("ممو ندارم", callback_data="nomemo")],
-                             [Btn("❌ انصراف", callback_data="m:home")]]))
+            reply_markup=Kb([[B("ممو ندارم", "nomemo", "success")],
+                             [B("❌ انـصـراف", "m:home", "danger")]]))
     if len(msg) > 120:
         return await u.message.reply_text("ممو خیلی طولانی است. دوباره بفرست.")
     await create_order(u, c, msg)
@@ -399,11 +456,18 @@ async def create_order(u: Update, c: ContextTypes.DEFAULT_TYPE, memo):
         "VALUES(?,?,?,?,?,'waiting',?)",
         (uid, str(amount), toman, address, memo, time.time()))
     db.commit()
+    card = cfg("card")
+    found = re.search(r"(?:\d[ -]?){15}\d", card)
+    copy = [f"<code>{esc(found.group())}</code>"] if found else []
     await reply(
-        f"سفارش #{cur.lastrowid}\n{amount} GRAM به آدرس:\n{address}\n"
-        f"ممو: {memo or 'ندارد'}\n\n"
-        f"مبلغ {toman:,} تومان را کارت‌به‌کارت کن:\n{cfg('card')}\n\n"
-        "تا ۲۰ دقیقه عکس رسید را همین‌جا بفرست.")
+        f"🧾 <b>فاکتور {SHOP} — سفارش #{cur.lastrowid}</b>\n━━━━━━━━━━━━━━━\n"
+        f"💎 مقدار: <b>{amount} GRAM</b>\n"
+        f"👛 آدرس:\n<code>{esc(address)}</code>\n"
+        f"📝 ممو: <code>{esc(memo or 'ندارد')}</code>\n"
+        f"💰 مبلغ: <b>{toman:,}</b> تومان\n━━━━━━━━━━━━━━━\n"
+        + "\n".join([f"💳 {esc(card)}"] + copy + [f"👤 به نام: <b>{esc(cfg('holder'))}</b>"]) +
+        "\n\n⏱ تا ۲۰ دقیقه <b>عکس رسید</b> را همین‌جا بفرستید.",
+        parse_mode="HTML", reply_markup=CANCEL)
 
 
 async def receipt(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -448,7 +512,7 @@ async def decide(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await tell(
             c.bot, ADMIN,
             f"#{oid}: مطمئنی در Tonviewer چنین تراکنشی نیست؟ ارسال دوباره‌ی اشتباه برنمی‌گردد.",
-            reply_markup=Kb([[Btn("بله، دوباره بفرست", callback_data=f"again:{oid}")]]))
+            reply_markup=Kb([[B("بله، دوباره بفرست", f"again:{oid}", "danger")]]))
     new = {"ok": "sending", "again": "sending", "no": "rejected", "done": "sent"}[action]
     if not move(oid, status, new):
         return await q.answer("این سفارش قبلاً بررسی شده.", show_alert=True)
@@ -461,7 +525,7 @@ async def decide(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await tell(c.bot, user, f"سفارش #{oid} رد شد. پشتیبانی: {cfg('support')}")
         return await tell(c.bot, ADMIN, f"#{oid} رد شد.")
     if action == "done":
-        await tell(c.bot, user, f"✅ {amount} GRAM برای سفارش #{oid} ارسال شد.")
+        await notify_sent(c.bot, user, oid, amount, address, None)
         return await tell(c.bot, ADMIN, f"#{oid} بسته شد.")
     await send_ton(c, oid, user, amount, address, status)
 
@@ -495,7 +559,7 @@ async def send_ton(c, oid, user, amount, address, previous):
         for attempt in range(3):  # تکرار این دستور بی‌خطر است
             try:
                 db.execute("UPDATE orders SET status='sent', tx=? WHERE id=?",
-                           (str(sent.normalized_hash), oid))
+                           (f"msg:{sent.normalized_hash}", oid))
                 break
             except Exception:
                 logging.exception("could not record order %s", oid)
@@ -504,8 +568,15 @@ async def send_ton(c, oid, user, amount, address, previous):
                                              "دوباره نفرست.")
                 else:
                     await asyncio.sleep(2)
-    await tell(c.bot, ADMIN, f"#{oid} ارسال شد.\nmessage hash: {sent.normalized_hash}")
-    await tell(c.bot, user, f"✅ {amount} GRAM برای سفارش #{oid} ارسال شد.")
+    # بیرون از قفل: پیدا کردن تراکنش واقعی برای لینک
+    tx = await tx_hash(sent.normalized_hash)
+    if tx:
+        try:
+            db.execute("UPDATE orders SET tx=? WHERE id=?", (f"tx:{tx}", oid))
+        except Exception:
+            logging.exception("could not save tx of order %s", oid)
+    await notify_sent(c.bot, user, oid, amount, address, tx)
+    await notify_sent(c.bot, ADMIN, oid, amount, address, tx, extra="(نسخه‌ی ادمین)")
 
 
 async def on_error(u, c: ContextTypes.DEFAULT_TYPE):
@@ -527,7 +598,7 @@ async def post_init(app: Application):
     db.commit()
     if stuck:
         await tell(app.bot, ADMIN, f"⚠️ {stuck} سفارش نیمه‌کاره مانده.",
-                   reply_markup=Kb([[Btn("📋 سفارش‌های باز", callback_data="adm:pending")]]))
+                   reply_markup=Kb([[B("📋 سفارش‌های باز", "adm:pending", "success")]]))
 
 
 async def post_shutdown(app: Application):
@@ -541,9 +612,9 @@ def main():
     # پیام ویرایش‌شده نادیده گرفته می‌شود
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler("start", start, private))
-    app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^m:(home|buy|support|admin)$"))
+    app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^m:(home|shop|buy|support|admin)$"))
     app.add_handler(CallbackQueryHandler(
-        admin_button, pattern=r"^adm:(markup|card|support|min|max|on|off|pending|wallet)$"))
+        admin_button, pattern=r"^adm:(markup|card|holder|support|min|max|on|off|pending|wallet)$"))
     app.add_handler(CallbackQueryHandler(no_memo, pattern=r"^nomemo$"))
     app.add_handler(CallbackQueryHandler(
         decide, pattern=r"^(ok|no|done|ask|again):\d+$", block=False))
