@@ -548,9 +548,12 @@ async def show_order(bot, oid):
 
 MENU = {stretch(label): (key, style) for label, key, style in (
     ("🛒 خـریـد مـحـصـول", "shop", "success"),
-    ("👛 کـیـف پـول", "wallet", "primary"),
-    ("📞 پـشـتـیـبـانـی", "support", "primary"),
+    ("👛 حـسـاب کـاربـری", "wallet", "primary"),
+    ("➕ افـزایـش مـوجـودی", "charge", "primary"),
+    ("📞 پـشـتـیـبـانـی", "support", "danger"),
     ("⚙️ پـنـل ادمـیـن", "admin", None))}
+# کیبورد قدیمی کاربرها هنوز کار کند
+OLD_MENU = {stretch("👛 کیف پول"): "wallet"}
 CANCEL_VERIFY = "❌ انصراف از احراز هویت"
 
 
@@ -560,8 +563,12 @@ def KB(label, style=None, **kw):
 
 
 def menu(uid):
-    rows = [[KB(label, style)] for label, (key, style) in MENU.items()
-            if key != "admin" or uid == ADMIN]
+    btn = {key: KB(label, style) for label, (key, style) in MENU.items()}
+    rows = [[btn["shop"]],
+            [btn["charge"], btn["wallet"]],  # چپ، راست
+            [btn["support"]]]
+    if uid == ADMIN:
+        rows.append([btn["admin"]])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
@@ -590,7 +597,11 @@ async def menu_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 async def menu_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     """دکمه‌های کیبورد اصلی."""
-    key = MENU[u.message.text][0]
+    text = u.message.text
+    key = OLD_MENU[text] if text in OLD_MENU else MENU[text][0]
+    if key == "charge":
+        c.user_data.clear()
+        return await start_charge(u, c)
     if key == "wallet":
         return await show_wallet(u, c)
     await open_menu(u, c, key)
@@ -1381,10 +1392,16 @@ async def wallet_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         db.execute("UPDATE topups SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
         c.user_data.pop("topup", None)
         return await reply("🗑 شارژ لغو شد.", reply_markup=menu(uid))
-    if cfg("topup") == "off":
-        return await reply("⛔️ شارژ کیف پول فعلاً غیرفعال است.", reply_markup=menu(uid))
     if action == "back":
         db.execute("UPDATE topups SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
+    await start_charge(u, c)
+
+
+async def start_charge(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    uid = u.effective_user.id
+    reply = u.effective_message.reply_text
+    if cfg("topup") == "off":
+        return await reply("⛔️ شارژ کیف پول فعلاً غیرفعال است.", reply_markup=menu(uid))
     c.user_data.pop("support", None)
     c.user_data["topup"] = True
     await reply(
@@ -1752,7 +1769,7 @@ def main():
     app.add_handler(CallbackQueryHandler(
         decide, pattern=r"^(ok|no|done|ask|again):\d+$", block=False))
     app.add_handler(CallbackQueryHandler(delete_channel, pattern=r"^chan:del:-?\d+$"))
-    app.add_handler(MessageHandler(private & filters.Text(list(MENU)), menu_text))
+    app.add_handler(MessageHandler(private & filters.Text([*MENU, *OLD_MENU]), menu_text))
     app.add_handler(MessageHandler(private & filters.Text([CANCEL_VERIFY]), cancel_verify))
     app.add_handler(MessageHandler(private & filters.CONTACT, contact))
     app.add_handler(MessageHandler(
