@@ -45,15 +45,17 @@ DEFAULTS = {  # قابل تغییر از پنل ادمین
     "max_topup": "100000000",
     "expire": "20",  # مهلت رسید (دقیقه)
     "quote": "5",    # اعتبار قیمت (دقیقه)
+    "daily": "0",    # سقف شارژ روزانه؛ صفر یعنی نامحدود
 }
 LABELS = {"markup": "درصد سود", "min": "حداقل خرید (GRAM)", "max": "حداکثر خرید (GRAM)",
           "quote": "اعتبار قیمت (دقیقه)", "card": "شماره کارت", "holder": "نام صاحب کارت",
           "min_topup": "حداقل شارژ (تومان)", "max_topup": "حداکثر شارژ (تومان)",
-          "expire": "مهلت رسید (دقیقه)", "shop": "نام فروشگاه", "welcome": "متن خوش‌آمد",
+          "expire": "مهلت رسید (دقیقه)",
+          "daily": "سقف شارژ روزانه (0 = نامحدود)", "shop": "نام فروشگاه", "welcome": "متن خوش‌آمد",
           "support": "آیدی پشتیبانی"}
 CATEGORIES = {  # عنوان دسته و تنظیمات آن
     "sale": ("💎 فروش و قیمت", ["markup", "min", "max", "quote"]),
-    "pay": ("💳 پرداخت و کیف پول", ["card", "holder", "min_topup", "max_topup", "expire"]),
+    "pay": ("💳 پرداخت و کیف پول", ["card", "holder", "min_topup", "max_topup", "daily", "expire"]),
     "texts": ("📝 متن‌ها و فروشگاه", ["shop", "welcome", "support"]),
 }
 cache = {"at": 0.0, "price": 0}
@@ -289,6 +291,7 @@ async def quote_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     action = q.data.split(":")[1]
     reply = u.effective_message.reply_text
     d.pop("topup", None)
+    d.pop("support", None)
     if action == "drop":  # لغو فاکتور پرداخت
         db.execute("UPDATE orders SET status='cancelled' WHERE user=? AND status='waiting'",
                    (q.from_user.id,))
@@ -360,10 +363,22 @@ async def price():
     return value
 
 
-def B(label, data=None, style=None, url=None):
+def stretch(text):
+    """کشیده‌نویسی فارسی: «برگشت» ← «بـرگـشـت»."""
+    return re.sub(r"([بپتثجچحخسشصضطظعغفقکگلمنهیئ])(?=[آ-غف-یپچژکگ])(?!(?<=ل)[اأإآ])",
+                  "\\1ـ", text)
+
+
+def B(label, data=None, style=None, url=None, copy=None):
     """دکمه‌ی شیشه‌ای رنگی: success سبز، primary آبی، danger قرمز."""
-    return Btn(label, callback_data=data, url=url,
-               api_kwargs={"style": style} if style else None)
+    if not str(data).startswith(("adm:", "del:")):
+        label = stretch(label)
+    extra = {}
+    if style:
+        extra["style"] = style
+    if copy:
+        extra["copy_text"] = {"text": copy}
+    return Btn(label, callback_data=data, url=url, api_kwargs=extra or None)
 
 
 def esc(value):
@@ -507,8 +522,14 @@ async def menu_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         body, keys = panel()
         return await reply(body, reply_markup=keys)
     if key == "support":
-        return await reply(f"📞 <b>پشتیبانی {esc(cfg('shop'))}</b>\n\n🆔 {esc(cfg('support'))}",
-                           parse_mode="HTML", reply_markup=Kb([HOME]))
+        name = cfg("support").strip().lstrip("@").split("t.me/")[-1]
+        link = (f"https://t.me/{name}" if re.fullmatch(r"[A-Za-z0-9_]{5,32}", name)
+                else f"tg://user?id={ADMIN}")
+        return await reply(
+            "📞 <b>لطفاً یکی از گزینه‌های زیر را برای ارتباط با پشتیبانی انتخاب کنید</b> 👇",
+            parse_mode="HTML", reply_markup=Kb([
+                [B("👤 ارتباط مستقیم", url=link, style="primary"),
+                 B("✉️ ارتباط غیرمستقیم", "s:write", "primary")], HOME]))
     if key == "shop":
         return await reply(
             "💎 <b>خرید رمز ارز</b>\n\n🔻 لطفاً ارز مورد نظر را انتخاب فرمایید:", parse_mode="HTML",
@@ -726,11 +747,11 @@ async def set_value(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
             raise InvalidOperation
         elif key == "welcome" and len(value) > 1000:
             raise InvalidOperation
-        elif key in ("min_topup", "max_topup", "expire", "quote"):
+        elif key in ("min_topup", "max_topup", "expire", "quote", "daily"):
             number = int(value.replace(",", "").replace("٬", ""))
             low, high = {"min_topup": (1000, int(cfg("max_topup"))),
                          "max_topup": (int(cfg("min_topup")), 10**10),
-                         "expire": (5, 1440), "quote": (1, 60)}[key]
+                         "expire": (5, 1440), "quote": (1, 60), "daily": (0, 10**10)}[key]
             if not low <= number <= high:
                 raise InvalidOperation
             value = str(number)
@@ -792,6 +813,8 @@ async def show_pending(bot):
 
 
 async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if await relay(u, c):
+        return
     msg, data = u.message.text.strip(), c.user_data
     uid = u.effective_user.id
     if uid == ADMIN and data.get("edit") == "discount":
@@ -930,15 +953,31 @@ async def wallet_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await reply("🗑 شارژ لغو شد.", reply_markup=menu(uid))
     if cfg("topup") == "off":
         return await reply("⛔️ شارژ کیف پول فعلاً غیرفعال است.", reply_markup=menu(uid))
+    if action == "back":
+        db.execute("UPDATE topups SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
+    c.user_data.pop("support", None)
     c.user_data["topup"] = True
-    await reply(f"✍️ مبلغ شارژ را به تومان ارسال فرمایید:\n"
-                f"🔢 حداقل: {int(cfg('min_topup')):,} | حداکثر: {int(cfg('max_topup')):,}",
-                reply_markup=Kb([[B("❌ انـصـراف", "w:drop", "danger")]]))
+    await reply(
+        "👋🏻 <b>شـارژ حـسـاب کـاربـری</b>\n\n"
+        "💰 <b>مبلغ شارژ را به تومان ارسال کنید.</b>\n\n"
+        "✅ 157879\n❌ 157,879\n❌ 157.879\n\n"
+        "⚠️ فقط عدد؛ بدون فاصله، کاما، نقطه یا حروف.\n"
+        f"🔢 حداقل {int(cfg('min_topup')):,} و حداکثر {int(cfg('max_topup')):,} تومان\n\n"
+        "🪙 بعد از پرداخت، موجودی شما امن و سریع زیاد می‌شود.",
+        parse_mode="HTML", reply_markup=Kb([[B("↩️ بازگشت", "w:drop", "danger")]]))
+
+
+def paid_today(uid):
+    offset = 12600  # تهران: UTC+3:30
+    start_day = (time.time() + offset) // 86400 * 86400 - offset
+    return db.execute("SELECT COALESCE(SUM(toman),0) FROM topups WHERE user=? "
+                      "AND status IN ('review','approved') AND created>=?",
+                      (uid, start_day)).fetchone()[0]
 
 
 async def topup_amount(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
     uid = u.effective_user.id
-    number = value.replace(",", "").replace("٬", "").replace("،", "")
+    number = value  # فقط عدد؛ کاما و نقطه پذیرفته نمی‌شود
     if not number.isdecimal() or not int(cfg("min_topup")) <= int(number) <= int(cfg("max_topup")):
         return await u.message.reply_text(
             f"⚠️ لطفاً مبلغی بین {int(cfg('min_topup')):,} تا {int(cfg('max_topup')):,} تومان ارسال فرمایید.",
@@ -947,19 +986,37 @@ async def topup_amount(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
         c.user_data.pop("topup", None)
         return await u.message.reply_text("⛔️ شارژ کیف پول فعلاً غیرفعال است.", reply_markup=menu(uid))
     toman = int(number)
+    today, cap = paid_today(uid), int(cfg("daily"))
+    if cap and today + toman > cap:
+        return await u.message.reply_text(
+            f"⚠️ سقف باقیمانده‌ی امروز شما {max(cap - today, 0):,} تومان است.",
+            reply_markup=Kb([[B("↩️ بازگشت", "w:drop", "danger")]]))
     db.execute("UPDATE topups SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
     tid = db.execute("INSERT INTO topups(user,toman,status,created) VALUES(?,?,'waiting',?)",
                      (uid, toman, time.time())).lastrowid
     c.user_data.pop("topup", None)
     card = cfg("card")
     found = re.search(r"(?:\d[ -]?){15}\d", card)
-    copy = [f"<code>{esc(found.group())}</code>"] if found else []
-    await u.message.reply_text(
-        f"🧾 <b>شارژ کیف پول — درخواست #{tid}</b>\n━━━━━━━━━━━━━━━\n"
-        f"💰 مبلغ قابل پرداخت: <b>{toman:,}</b> تومان\n━━━━━━━━━━━━━━━\n"
-        + "\n".join([f"💳 {esc(card)}"] + copy + [f"👤 به نام: <b>{esc(cfg('holder'))}</b>"]) +
-        f"\n\n⏱ لطفاً حداکثر تا {cfg('expire')} دقیقه <b>تصویر رسید</b> را در همین گفتگو ارسال فرمایید.",
-        parse_mode="HTML", reply_markup=Kb([[B("❌ لغو", "w:drop", "danger")]]))
+    digits = re.sub(r"\D", "", found.group()) if found else ""
+    rows = [["👛 مبلغ واریز", f"{toman:,} تومان"],
+            ["📊 واریز امروز", f"{today:,} تومان"],
+            ["💎 سقف باقیمانده", f"{max(cap - today, 0):,} تومان" if cap else "نامحدود"]]
+    owner = f"به نام <b>{esc(cfg('holder'))}</b>"
+    steps = ["<b>1</b> مبلغ را دقیقاً به کارت بالا واریز کن.",
+             "<b>2</b> بعد از واریز، عکس رسید بانکی را بفرست.",
+             f"<b>3</b> مهلت ارسال رسید {cfg('expire')} دقیقه است.",
+             "<b>4</b> تا تأیید پشتیبانی کمی صبور باش."]
+    rich = (table("💳 جزئیات فاکتور پرداخت کارت به کارت", rows, ["📊 مشخصه", "📋 اطلاعات"])
+            + table("💳 شماره کارت مقصد", [[f"<code>{esc(digits or card)}</code>"], [owner]])
+            + table("💡 راهنمای پرداخت", [[step] for step in steps]))
+    plain = ("💳 <b>فاکتور پرداخت کارت به کارت</b>\n\n"
+             + "\n".join(f"{k}: <b>{v}</b>" for k, v in rows)
+             + f"\n\n💳 <code>{esc(digits or card)}</code>\n👤 {owner}\n\n" + "\n".join(steps))
+    first = [B("🏠 به منو", "w:drop", "danger")]
+    if digits:
+        first.insert(0, B("💳 کپی شماره کارت", style="primary", copy=digits))
+    await send_rich(c.bot, u.effective_chat.id, rich, plain,
+                    Kb([first, [B("↩️ بازگشت", "w:back", "danger")]]))
 
 
 async def show_topup(bot, tid):
@@ -1000,6 +1057,60 @@ async def decide_topup(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await tell(c.bot, ADMIN, f"✅ شارژ #{tid} تأیید شد.")
 
 
+# ---------- پشتیبانی داخل بات ----------
+db.execute("""CREATE TABLE IF NOT EXISTS tickets(
+    id INTEGER PRIMARY KEY, user INTEGER, sender TEXT, text TEXT, created REAL)""")
+
+
+async def support_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    await q.answer()
+    action, _, target = q.data.split(":")[1].partition("_")
+    if action == "reply" and q.from_user.id != ADMIN:
+        return
+    c.user_data.clear()
+    if action == "reply":
+        c.user_data["reply_to"] = int(target)
+        body = f"✍️ پاسخ خود را برای کاربر {target} بفرست."
+    else:
+        c.user_data["support"] = True
+        body = "✉️ پیام خود را بنویسید (متن، عکس، ویس یا فایل)."
+    await u.effective_message.reply_text(body, reply_markup=CANCEL)
+
+
+async def relay(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """پیام پشتیبانی را رد و بدل می‌کند؛ اگر پیام مربوط نبود False."""
+    m, who, data = u.message, u.effective_user, c.user_data
+    if who.id == ADMIN and "reply_to" in data:
+        user, sender = data["reply_to"], "admin"
+    elif data.get("support"):
+        user, sender = who.id, "user"
+    else:
+        return False
+    try:
+        if sender == "admin":
+            await c.bot.send_message(user, "📩 پاسخ پشتیبانی:")
+            await c.bot.copy_message(user, m.chat_id, m.message_id, reply_markup=Kb(
+                [[B("✉️ ارسال پیام", "s:write", "primary")]]))
+        else:
+            await c.bot.send_message(ADMIN, f"📨 پیام پشتیبانی از {who.full_name}\n🆔 {user}")
+            await c.bot.copy_message(ADMIN, m.chat_id, m.message_id, reply_markup=Kb(
+                [[B("↩️ پاسخ", f"s:reply_{user}", "success")]]))
+    except Exception:
+        logging.exception("support relay failed for %s", user)
+        await m.reply_text(FAILED)
+        return True
+    data.clear()
+    db.execute("INSERT INTO tickets(user,sender,text,created) VALUES(?,?,?,?)",
+               (user, sender, m.text or m.caption or "[فایل]", time.time()))
+    await m.reply_text("✅ پیام شما ارسال شد.", reply_markup=menu(who.id))
+    return True
+
+
+async def other_message(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await relay(u, c)
+
+
 # ---------- ذخیره‌ی مرحله‌ی گفتگو ----------
 def save_session(uid, data):
     db.execute("INSERT OR REPLACE INTO sessions VALUES(?,?)",
@@ -1032,6 +1143,8 @@ async def store_state(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 async def receipt(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if await relay(u, c):
+        return
     who, m = u.effective_user, u.message
     kind = "photo" if m.photo else "document"
     file = m.photo[-1] if m.photo else m.document
@@ -1185,7 +1298,7 @@ def main():
     app.add_handler(TypeHandler(Update, load_state), group=-1)
     app.add_handler(TypeHandler(Update, store_state), group=1)
     app.add_handler(CommandHandler("start", start, private))
-    app.add_handler(CallbackQueryHandler(wallet_button, pattern=r"^w:(home|charge|drop)$"))
+    app.add_handler(CallbackQueryHandler(wallet_button, pattern=r"^w:(home|charge|drop|back)$"))
     app.add_handler(CallbackQueryHandler(decide_topup, pattern=r"^(tok|tno):\d+$"))
     app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^m:(home|shop|buy|support|admin)$"))
     app.add_handler(CallbackQueryHandler(
@@ -1199,6 +1312,8 @@ def main():
     app.add_handler(MessageHandler(
         private & (filters.PHOTO | filters.Document.IMAGE | filters.Document.PDF), receipt))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, text))
+    app.add_handler(CallbackQueryHandler(support_button, pattern=r"^s:(write|reply_\d+)$"))
+    app.add_handler(MessageHandler(private & ~filters.COMMAND, other_message))
     app.add_error_handler(on_error)
     app.run_polling()
 
