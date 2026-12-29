@@ -8,12 +8,13 @@ MARKUP_PERCENT, NOBITEX_SYMBOL
 همه چیز با دکمه است؛ ادمین دکمه‌ی «پنل ادمین» را در منو می‌بیند.
 مقادیر .env فقط پیش‌فرض‌اند؛ بعداً از پنل تغییر می‌کنند.
 """
-import asyncio, html, inspect, logging, os, re, sqlite3, time
+import asyncio, base64, binascii, html, inspect, logging, os, re, sqlite3, time
 from decimal import Decimal, InvalidOperation
 
 import httpx
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
+from telegram.error import BadRequest, EndPointNotFound
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 from ton_core import Address, NetworkGlobalID
@@ -113,6 +114,160 @@ db.execute("""CREATE TABLE IF NOT EXISTS orders(
 db.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
 settings = dict(db.execute("SELECT k,v FROM settings").fetchall())  # کش تنظیمات
 lock = asyncio.Lock()
+db.execute("""CREATE TABLE IF NOT EXISTS discounts(
+    code TEXT PRIMARY KEY, kind TEXT, value INTEGER, max_uses INTEGER)""")
+for column in ("code TEXT", "discount INTEGER DEFAULT 0"):  # ارتقای دیتابیس قبلی
+    try:
+        db.execute(f"ALTER TABLE orders ADD COLUMN {column}")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e):
+            raise
+
+QUOTE_TTL = 5 * 60  # اعتبار قیمت پیش‌فاکتور
+MIN_PAY = 1000  # حداقل مبلغ قابل پرداخت بعد از تخفیف
+ADDRESS_PROMPT = (
+    "💼 <b>آدرس ولت تون (TON)</b>\n\n"
+    "⚠️ <b>نکات مهم پیش از ارسال آدرس:</b>\n\n"
+    "• آدرس باید مخصوص شبکه‌ی TON باشد.\n"
+    "• آدرس را کامل و بدون فاصله یا تغییر ارسال فرمایید.\n"
+    "• مسئولیت صحت آدرس واردشده بر عهده‌ی کاربر است.\n\n"
+    "📎 <b>نمونه‌ی قالب آدرس:</b>\n"
+    "<code>UQ…………………xY</code>\nیا\n<code>EQ…………………9K</code>\n\n"
+    "🔓 لطفاً آدرس ولت تون (TON) خود را ارسال فرمایید:")
+
+
+def valid_address(value):
+    """قالب، نوع شبکه و checksum آدرس را بررسی می‌کند."""
+    prefix = "[UEk0]Q" if TESTNET else "[UE]Q"
+    if not re.fullmatch(prefix + r"[A-Za-z0-9_+/-]{46}", value):
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(value.replace("+", "-").replace("/", "_"))
+        if binascii.crc_hqx(raw[:34], 0) != int.from_bytes(raw[34:], "big"):
+            return False
+        Address(value)
+    except Exception:
+        return False
+    return True
+
+
+def find_discount(code, uid, toman):
+    """(مبلغ تخفیف, پیام خطا)"""
+    row = db.execute("SELECT kind,value,max_uses FROM discounts WHERE code=?", (code,)).fetchone()
+    if not row:
+        return 0, "کد تخفیف واردشده معتبر نیست."
+    kind, value, max_uses = row
+    active = ("(status IN ('review','sending','check','sent') "
+              "OR (status='waiting' AND created>?))")
+    since = time.time() - EXPIRE
+    if db.execute(f"SELECT COUNT(*) FROM orders WHERE code=? AND user=? AND {active} "
+                  "AND status!='waiting'", (code, uid, since)).fetchone()[0]:
+        return 0, "شما پیش‌تر از این کد استفاده کرده‌اید."
+    if max_uses:
+        used = db.execute(f"SELECT COUNT(*) FROM orders WHERE code=? AND {active} "
+                          "AND NOT (user=? AND status='waiting')",
+                          (code, since, uid)).fetchone()[0]
+        if used >= max_uses:
+            return 0, "ظرفیت استفاده از این کد تکمیل شده است."
+    off = toman * value // 100 if kind == "percent" else value
+    if toman - off < MIN_PAY:
+        return 0, "این کد برای مبلغ این فاکتور قابل استفاده نیست."
+    return off, None
+
+
+async def send_rich(bot, chat, rich, fallback, markup):
+    """پیام جدول‌دار؛ اگر پشتیبانی نشد، متن ساده."""
+    try:
+        await bot.do_api_request("sendRichMessage", api_kwargs={
+            "chat_id": chat, "rich_message": {"html": rich, "is_rtl": True},
+            "reply_markup": markup.to_dict()})
+    except (BadRequest, EndPointNotFound):
+        logging.warning("rich message failed", exc_info=True)
+        await bot.send_message(chat, fallback, parse_mode="HTML", reply_markup=markup)
+
+
+def table(title, rows, head=None):
+    out = f"<table bordered striped><caption>{title}</caption>"
+    if head:
+        out += "<tr>" + "".join(f"<th>{h}</th>" for h in head) + "</tr>"
+    for row in rows:
+        out += "<tr>" + "".join(f'<td align="center">{v}</td>' for v in row) + "</tr>"
+    return out + "</table>"
+
+
+async def show_quote(u, c):
+    """پیش‌فاکتور برای بررسی نهایی کاربر."""
+    d = c.user_data
+    off = d.get("off", 0)
+    rows = [["💎 مقدار خرید", f"{d['amount']} تون"],
+            ["📝 ممو", esc(d["memo"] or "ندارد")],
+            ["💰 مبلغ فاکتور", f"{d['toman']:,} تومان"]]
+    if off:
+        rows.append([f"🎟 تخفیف ({esc(d['code'])})", f"{off:,} تومان"])
+    rows.append(["💳 مبلغ نهایی", f"{d['toman'] - off:,} تومان"])
+    address = f"<code>{esc(d['address'])}</code>"
+    guide = "در صورت صحت اطلاعات، دکمه‌ی «تأیید» را بزنید."
+    rich = (table("🧾 فاکتور خرید ارز تون", rows, ["📊 مشخصه", "📋 اطلاعات"])
+            + table("👛 آدرس کیف پول", [[address]])
+            + table("💡 راهنما", [[guide]]))
+    plain = ("🧾 <b>فاکتور خرید ارز تون</b>\n\n"
+             + "\n".join(f"{k}: <b>{v}</b>" for k, v in rows)
+             + f"\n\n👛 آدرس کیف پول:\n{address}\n\n💡 {guide}")
+    keys = Kb([[B("✅ تـأیـیـد", "q:ok", "success"), B("❌ لـغـو خـریـد", "q:cancel", "danger")],
+               [B("🗑 حـذف کـد تـخـفـیـف", "q:nocode", "primary") if off
+                else B("🎟 اعـمـال کـد تـخـفـیـف", "q:code", "primary")]])
+    await send_rich(c.bot, u.effective_chat.id, rich, plain, keys)
+
+
+async def make_quote(u, c, memo):
+    now = await price()
+    if not now:
+        return await u.effective_message.reply_text(
+            f"در حال حاضر فروش غیرفعال است.\nپشتیبانی: {cfg('support')}")
+    d = c.user_data
+    d.update(memo=memo, toman=int(d["amount"] * now), at=time.time())
+    d.pop("await_code", None)
+    if d.get("code"):
+        d["off"], error = find_discount(d["code"], u.effective_user.id, d["toman"])
+        if error:
+            d.pop("code")
+            await u.effective_message.reply_text(error)
+    await show_quote(u, c)
+
+
+async def quote_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q, d = u.callback_query, c.user_data
+    await q.answer()
+    action = q.data.split(":")[1]
+    reply = u.effective_message.reply_text
+    if action == "drop":  # لغو فاکتور پرداخت
+        db.execute("UPDATE orders SET status='cancelled' WHERE user=? AND status='waiting'",
+                   (q.from_user.id,))
+        d.clear()
+        return await reply("سفارش شما لغو شد.", reply_markup=menu(q.from_user.id))
+    if "toman" not in d:
+        return await reply("این فاکتور منقضی شده است. لطفاً دوباره اقدام فرمایید.",
+                           reply_markup=menu(q.from_user.id))
+    if action == "cancel":
+        d.clear()
+        return await reply("خرید لغو شد.", reply_markup=menu(q.from_user.id))
+    if action == "code":
+        d["await_code"] = True
+        return await reply("🎟 لطفاً کد تخفیف خود را ارسال فرمایید:",
+                           reply_markup=Kb([[B("🔙 بازگشت به فاکتور", "q:back", "primary")]]))
+    if action == "back":
+        d.pop("await_code", None)
+        return await show_quote(u, c)
+    if action == "nocode":
+        d.pop("code", None)
+        d.pop("off", None)
+        return await show_quote(u, c)
+    if time.time() - d["at"] > QUOTE_TTL:
+        await reply("قیمت به‌روز شد. لطفاً فاکتور جدید را بررسی و تأیید فرمایید.")
+        return await make_quote(u, c, d["memo"])
+    await create_order(u, c)
+
+
 
 
 def cfg(key):
@@ -240,13 +395,18 @@ async def tell(bot, chat, message, **kw):
         return False
 
 
+def discount_note(oid):
+    code, off = db.execute("SELECT code,discount FROM orders WHERE id=?", (oid,)).fetchone()
+    return f" (کد {code}: {off:,} تخفیف)" if code else ""
+
+
 async def show_order(bot, oid):
     """رسید و دکمه‌های سفارش را برای ادمین می‌فرستد."""
     user, amount, toman, address, status, file_id, kind, note, memo = db.execute(
         "SELECT user,amount,toman,address,status,file_id,kind,note,memo "
         "FROM orders WHERE id=?", (oid,)).fetchone()
     caption = (f"سفارش #{oid} ({status})\nکاربر: {user}\n{note or ''}\n"
-               f"{amount} GRAM = {toman:,} تومان\n{address}\nممو: {memo or 'ندارد'}\n\n")
+               f"{amount} GRAM = {toman:,} تومان{discount_note(oid)}\n{address}\nممو: {memo or 'ندارد'}\n\n")
     caption += ("⚠️ اول واریز را در حساب بانکی چک کن، نه فقط عکس."
                 if status == "review" else
                 "⚠️ قبل از هر کاری کیف پول را در Tonviewer چک کن.")
@@ -274,7 +434,7 @@ CANCEL = Kb([[B("❌ انـصـراف", "m:home", "danger")]])
 WELCOME = (f"🌟 <b>به {SHOP} خوش آمدید!</b> 🌟\n\n"
            "💎 خرید تون (GRAM) با تحویل سریع به کیف پول شخصی شما 🚀\n"
            "🔎 بعد از واریز، لینک تراکنش برایتان ارسال می‌شود.\n\n"
-           "🔻 از منوی زیر انتخاب کنید:")
+           "🔻 لطفاً از منوی زیر انتخاب فرمایید:")
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
     c.user_data.clear()
     await u.effective_message.reply_text(
@@ -295,19 +455,19 @@ async def menu_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
                            parse_mode="HTML", reply_markup=Kb([HOME]))
     if key == "shop":
         return await reply(
-            "💎 <b>خرید رمز ارز</b>\n\n🔻 ارز مورد نظر را انتخاب کنید:", parse_mode="HTML",
+            "💎 <b>خرید رمز ارز</b>\n\n🔻 لطفاً ارز مورد نظر را انتخاب فرمایید:", parse_mode="HTML",
             reply_markup=Kb([[B("💎 خـریـد ارز تـون (GRAM)", "m:buy", "primary")], HOME]))
     if key == "buy":
         now = await price()
         if not now:
-            return await reply(f"⛔️ فروش فعلاً بسته است.\nپشتیبانی: {cfg('support')}",
+            return await reply(f"⛔️ در حال حاضر فروش غیرفعال است.\nپشتیبانی: {cfg('support')}",
                                reply_markup=Kb([HOME]))
         c.user_data["buy"] = True
         return await reply(
             f"💎 <b>تون‌کوین (GRAM) — کیف پول شخصی</b>\n\n"
             f"💰 قیمت هر واحد: <b>{now:,}</b> تومان\n"
             f"🔢 حداقل: {cfg('min')} | حداکثر: {cfg('max')}\n\n"
-            "✍️ مقدار مورد نظر را ارسال کنید:", parse_mode="HTML", reply_markup=CANCEL)
+            "✍️ لطفاً مقدار مورد نظر را ارسال فرمایید:", parse_mode="HTML", reply_markup=CANCEL)
     await reply(WELCOME, parse_mode="HTML", reply_markup=menu(uid))
 
 
@@ -319,6 +479,7 @@ def panel():
                    f"adm:{'off' if on else 'on'}", "danger" if on else "success")])
     keys.append([B("📋 سفارش‌های باز", "adm:pending", "success"),
                  B("👛 موجودی کیف پول", "adm:wallet", "success")])
+    keys.append([B("🎟 کدهای تخفیف", "adm:discounts", "primary")])
     keys.append(HOME)
     return f"⚙️ پنل ادمین {SHOP}\nفروش: {'باز' if on else 'بسته'}\n\n{info}", Kb(keys)
 
@@ -330,6 +491,14 @@ async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     key = q.data.split(":")[1]
     c.user_data.clear()
+    if key == "discounts":
+        return await show_discounts(c.bot)
+    if key == "newcode":
+        c.user_data["edit"] = "discount"
+        return await tell(
+            c.bot, ADMIN, "کد را به این شکل بفرست:\nکد  مقدار  تعداد(اختیاری)\n\n"
+            "OFF10 10% 50  ← ده درصد، ۵۰ بار\nGIFT 20000  ← ۲۰ هزار تومان، نامحدود",
+            reply_markup=Kb([[B("❌ لغو", "m:admin", "danger")]]))
     if key in LABELS:
         c.user_data["edit"] = key
         return await tell(c.bot, ADMIN, f"مقدار جدید «{LABELS[key]}» را بفرست.",
@@ -379,6 +548,41 @@ async def set_value(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
     await u.message.reply_text("ذخیره شد ✅\n\n" + body, reply_markup=keys)
 
 
+async def show_discounts(bot):
+    rows = db.execute("SELECT code,kind,value,max_uses FROM discounts ORDER BY code").fetchall()
+    lines, keys = [], []
+    for code, kind, value, max_uses in rows:
+        amount = f"{value}٪" if kind == "percent" else f"{value:,} تومان"
+        lines.append(f"{code}: {amount} | سقف: {max_uses or 'نامحدود'}")
+        keys.append([B(f"🗑 حذف {code}", f"del:{code}", "danger")])
+    keys.append([B("➕ کد جدید", "adm:newcode", "success")])
+    keys.append([B("🔙 پنل ادمین", "m:admin")])
+    await tell(bot, ADMIN, "🎟 کدهای تخفیف\n\n" + ("\n".join(lines) or "کدی ثبت نشده است."),
+               reply_markup=Kb(keys))
+
+
+async def add_discount(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
+    match = re.fullmatch(r"([A-Za-z0-9_-]{2,32})\s+(\d+)\s*([%٪]?)(?:\s+(\d+))?", value)
+    if match:
+        code, number, percent, uses = match.groups()
+        number, uses = int(number), int(uses or 0)
+    if not match or number <= 0 or (percent and number > 99) or number > 10**9 or uses > 10**9:
+        return await u.message.reply_text("قالب نامعتبر است. مثال: OFF10 10% 50")
+    db.execute("INSERT OR REPLACE INTO discounts VALUES(?,?,?,?)",
+               (code.upper(), "percent" if percent else "fixed", number, uses))
+    c.user_data.clear()
+    await u.message.reply_text("کد تخفیف ذخیره شد ✅")
+    await show_discounts(c.bot)
+
+
+async def delete_discount(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    await q.answer()
+    if q.from_user.id == ADMIN:
+        db.execute("DELETE FROM discounts WHERE code=?", (q.data.split(":", 1)[1],))
+        await show_discounts(c.bot)
+
+
 async def show_pending(bot):
     rows = db.execute("SELECT id FROM orders WHERE status IN ('review','check') "
                       "ORDER BY id LIMIT 20").fetchall()
@@ -391,12 +595,26 @@ async def show_pending(bot):
 async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     msg, data = u.message.text.strip(), c.user_data
     uid = u.effective_user.id
+    if uid == ADMIN and data.get("edit") == "discount":
+        return await add_discount(u, c, msg)
     if uid == ADMIN and "edit" in data:
         return await set_value(u, c, msg)
     if "buy" not in data:
         return await start(u, c)
     if not await price():
-        return await u.message.reply_text(f"فروش فعلاً بسته است.\nپشتیبانی: {cfg('support')}")
+        return await u.message.reply_text(
+            f"در حال حاضر فروش غیرفعال است.\nپشتیبانی: {cfg('support')}")
+    if "toman" in data:  # پیش‌فاکتور باز است
+        if data.get("await_code"):
+            code = msg.upper()
+            off, error = find_discount(code, uid, data["toman"])
+            if error:
+                return await u.message.reply_text(
+                    error, reply_markup=Kb([[B("🔙 بازگشت به فاکتور", "q:back", "primary")]]))
+            data.update(code=code, off=off)
+            data.pop("await_code")
+            await u.message.reply_text(f"✅ کد تخفیف اعمال شد: {off:,} تومان")
+        return await show_quote(u, c)
     if "amount" not in data:
         low, high = Decimal(cfg("min")), Decimal(cfg("max"))
         try:
@@ -404,70 +622,73 @@ async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
             if not low <= amount <= high:
                 raise InvalidOperation
         except InvalidOperation:
-            return await u.message.reply_text(f"یک عدد بین {low} و {high} بفرست.",
-                                             reply_markup=CANCEL)
+            return await u.message.reply_text(
+                f"لطفاً عددی بین {low} تا {high} ارسال فرمایید.", reply_markup=CANCEL)
         data["amount"] = amount
-        return await u.message.reply_text("آدرس کیف پول TON خودت را بفرست:",
-                                         reply_markup=CANCEL)
+        return await u.message.reply_text(ADDRESS_PROMPT, parse_mode="HTML", reply_markup=CANCEL)
     if "address" not in data:
-        try:
-            Address(msg)
-        except Exception:
-            return await u.message.reply_text("آدرس معتبر نیست. دوباره بفرست.",
-                                             reply_markup=CANCEL)
+        if not valid_address(msg):
+            return await u.message.reply_text(
+                "❌ آدرس واردشده معتبر نیست.\nلطفاً آدرس صحیح ولت تون (TON) را ارسال فرمایید "
+                "(با UQ یا EQ آغاز می‌شود و ۴۸ کاراکتر است).", reply_markup=CANCEL)
         data["address"] = msg
         return await u.message.reply_text(
-            "اگر کیف پولت ممو (Memo / Comment) دارد، دقیق همان را بفرست.\n"
-            "⚠️ برای صرافی‌ها معمولاً لازم است و بدون آن واریز گم می‌شود.",
+            "📝 در صورتی که کیف پول شما ممو (Memo / Comment) دارد، دقیقاً همان را ارسال فرمایید.\n"
+            "⚠️ برای واریز به صرافی‌ها معمولاً ممو الزامی است و بدون آن مبلغ از دست می‌رود.",
             reply_markup=Kb([[B("ممو ندارم", "nomemo", "success")],
                              [B("❌ انـصـراف", "m:home", "danger")]]))
     if len(msg) > 120:
-        return await u.message.reply_text("ممو خیلی طولانی است. دوباره بفرست.")
-    await create_order(u, c, msg)
+        return await u.message.reply_text("ممو بیش از حد طولانی است. لطفاً دوباره ارسال فرمایید.")
+    await make_quote(u, c, msg)
 
 
 async def no_memo(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await u.callback_query.answer()
-    if "address" in c.user_data:
-        await create_order(u, c, "")
+    if "address" in c.user_data and "toman" not in c.user_data:
+        await make_quote(u, c, "")
 
 
-async def create_order(u: Update, c: ContextTypes.DEFAULT_TYPE, memo):
+async def create_order(u: Update, c: ContextTypes.DEFAULT_TYPE):
     data, uid, reply = c.user_data, u.effective_user.id, u.effective_message.reply_text
-    amount, address = data["amount"], data["address"]
-    now = await price()
-    if not now:
-        return await reply(f"فروش فعلاً بسته است.\nپشتیبانی: {cfg('support')}")
+    amount, address, memo, toman = data["amount"], data["address"], data["memo"], data["toman"]
+    if not await price():
+        return await reply(f"در حال حاضر فروش غیرفعال است.\nپشتیبانی: {cfg('support')}")
     try:  # قبل از گرفتن پول، موجودی کافی باشد
         wallet = c.application.bot_data["wallet"]
         await wallet.refresh()
         free = wallet.balance - reserved(uid)
     except Exception:
         logging.exception("balance check failed")
-        return await reply("خطای موقت. چند لحظه بعد ممو را بفرست یا دکمه را دوباره بزن.")
-    data.clear()
+        return await reply("خطای موقت رخ داد. لطفاً چند لحظه بعد دوباره «تأیید» را بزنید.")
     if free < nano(amount) + FEE:
+        data.clear()
         return await reply(
-            f"الان این مقدار موجود نیست. مقدار کمتری بفرست.\nپشتیبانی: {cfg('support')}")
-    toman = int(amount * now)
+            f"این مقدار در حال حاضر موجود نیست. لطفاً مقدار کمتری انتخاب کنید.\n"
+            f"پشتیبانی: {cfg('support')}", reply_markup=menu(uid))
+    code, off = data.get("code"), 0
+    if code:  # کد ممکن است در این فاصله حذف یا پر شده باشد
+        off, error = find_discount(code, uid, toman)
+        if error:
+            data.pop("code")
+            data.pop("off", None)
+            await reply(error)
+            return await show_quote(u, c)
+    data.clear()
     db.execute("UPDATE orders SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
     cur = db.execute(
-        "INSERT INTO orders(user,amount,toman,address,memo,status,created) "
-        "VALUES(?,?,?,?,?,'waiting',?)",
-        (uid, str(amount), toman, address, memo, time.time()))
+        "INSERT INTO orders(user,amount,toman,address,memo,status,created,code,discount) "
+        "VALUES(?,?,?,?,?,'waiting',?,?,?)",
+        (uid, str(amount), toman - off, address, memo, time.time(), code, off))
     db.commit()
     card = cfg("card")
     found = re.search(r"(?:\d[ -]?){15}\d", card)
     copy = [f"<code>{esc(found.group())}</code>"] if found else []
     await reply(
-        f"🧾 <b>فاکتور {SHOP} — سفارش #{cur.lastrowid}</b>\n━━━━━━━━━━━━━━━\n"
-        f"💎 مقدار: <b>{amount} GRAM</b>\n"
-        f"👛 آدرس:\n<code>{esc(address)}</code>\n"
-        f"📝 ممو: <code>{esc(memo or 'ندارد')}</code>\n"
-        f"💰 مبلغ: <b>{toman:,}</b> تومان\n━━━━━━━━━━━━━━━\n"
+        f"🧾 <b>اطلاعات پرداخت — سفارش #{cur.lastrowid}</b>\n━━━━━━━━━━━━━━━\n"
+        f"💰 مبلغ قابل پرداخت: <b>{toman - off:,}</b> تومان\n━━━━━━━━━━━━━━━\n"
         + "\n".join([f"💳 {esc(card)}"] + copy + [f"👤 به نام: <b>{esc(cfg('holder'))}</b>"]) +
-        "\n\n⏱ تا ۲۰ دقیقه <b>عکس رسید</b> را همین‌جا بفرستید.",
-        parse_mode="HTML", reply_markup=CANCEL)
+        "\n\n⏱ لطفاً حداکثر تا ۲۰ دقیقه <b>تصویر رسید</b> را در همین گفتگو ارسال فرمایید.",
+        parse_mode="HTML", reply_markup=Kb([[B("❌ لغو سفارش", "q:drop", "danger")]]))
 
 
 async def receipt(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -477,7 +698,7 @@ async def receipt(u: Update, c: ContextTypes.DEFAULT_TYPE):
         (who.id,)).fetchone()
     if not row:
         return await m.reply_text(
-            f"سفارش بازی نداری.\nاگر واریز کرده‌ای: {cfg('support')}",
+            f"سفارش بازی برای شما ثبت نشده است.\nدر صورت واریز وجه، با پشتیبانی تماس بگیرید: {cfg('support')}",
             reply_markup=menu(who.id))
     oid, created = row
     kind = "photo" if m.photo else "document"
@@ -488,9 +709,9 @@ async def receipt(u: Update, c: ContextTypes.DEFAULT_TYPE):
                     who.full_name + (" ⏰ رسید بعد از مهلت؛ قیمت را چک کن"
                                      if time.time() - created > EXPIRE else ""), oid))
     except sqlite3.IntegrityError:
-        return await m.reply_text(f"این رسید قبلاً استفاده شده.\nپشتیبانی: {cfg('support')}")
+        return await m.reply_text(f"این رسید پیش‌تر ثبت شده است.\nپشتیبانی: {cfg('support')}")
     move(oid, "waiting", "review")
-    await m.reply_text(f"رسید سفارش #{oid} ثبت شد. منتظر تأیید باش.\nپشتیبانی: {cfg('support')}")
+    await m.reply_text(f"رسید سفارش #{oid} با موفقیت ثبت شد. لطفاً منتظر تأیید بمانید.\nپشتیبانی: {cfg('support')}")
     await show_order(c.bot, oid)
 
 
@@ -522,7 +743,7 @@ async def decide(u: Update, c: ContextTypes.DEFAULT_TYPE):
     except Exception:
         logging.warning("could not remove buttons of order %s", oid)
     if action == "no":
-        await tell(c.bot, user, f"سفارش #{oid} رد شد. پشتیبانی: {cfg('support')}")
+        await tell(c.bot, user, f"سفارش #{oid} تأیید نشد. جهت پیگیری با پشتیبانی تماس بگیرید: {cfg('support')}")
         return await tell(c.bot, ADMIN, f"#{oid} رد شد.")
     if action == "done":
         await notify_sent(c.bot, user, oid, amount, address, None)
@@ -614,7 +835,10 @@ def main():
     app.add_handler(CommandHandler("start", start, private))
     app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^m:(home|shop|buy|support|admin)$"))
     app.add_handler(CallbackQueryHandler(
-        admin_button, pattern=r"^adm:(markup|card|holder|support|min|max|on|off|pending|wallet)$"))
+        admin_button, pattern=r"^adm:(markup|card|holder|support|min|max|on|off|pending|wallet|discounts|newcode)$"))
+    app.add_handler(CallbackQueryHandler(
+        quote_button, pattern=r"^q:(ok|cancel|code|back|nocode|drop)$"))
+    app.add_handler(CallbackQueryHandler(delete_discount, pattern=r"^del:[A-Z0-9_-]+$"))
     app.add_handler(CallbackQueryHandler(no_memo, pattern=r"^nomemo$"))
     app.add_handler(CallbackQueryHandler(
         decide, pattern=r"^(ok|no|done|ask|again):\d+$", block=False))
