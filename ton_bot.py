@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 import httpx
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
+from telegram import KeyboardButton, ReplyKeyboardMarkup
 from telegram.error import BadRequest, EndPointNotFound
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ApplicationHandlerStop, ContextTypes, MessageHandler,
@@ -45,17 +46,19 @@ DEFAULTS = {  # قابل تغییر از پنل ادمین
     "max_topup": "100000000",
     "expire": "20",  # مهلت رسید (دقیقه)
     "quote": "5",    # اعتبار قیمت (دقیقه)
-    "daily": "0",    # سقف شارژ روزانه؛ صفر یعنی نامحدود
+    "daily0": "400000",  # سقف روزانه بدون احراز هویت (0 = نامحدود)
+    "daily1": "800000",  # سقف روزانه احراز سطح یک (0 = نامحدود)
 }
 LABELS = {"markup": "درصد سود", "min": "حداقل خرید (GRAM)", "max": "حداکثر خرید (GRAM)",
           "quote": "اعتبار قیمت (دقیقه)", "card": "شماره کارت", "holder": "نام صاحب کارت",
           "min_topup": "حداقل شارژ (تومان)", "max_topup": "حداکثر شارژ (تومان)",
           "expire": "مهلت رسید (دقیقه)",
-          "daily": "سقف شارژ روزانه (0 = نامحدود)", "shop": "نام فروشگاه", "welcome": "متن خوش‌آمد",
+          "daily0": "سقف روزانه بدون احراز (0 = نامحدود)",
+          "daily1": "سقف روزانه احراز سطح ۱ (0 = نامحدود)", "shop": "نام فروشگاه", "welcome": "متن خوش‌آمد",
           "support": "آیدی پشتیبانی"}
 CATEGORIES = {  # عنوان دسته و تنظیمات آن
     "sale": ("💎 فروش و قیمت", ["markup", "min", "max", "quote"]),
-    "pay": ("💳 پرداخت و کیف پول", ["card", "holder", "min_topup", "max_topup", "daily", "expire"]),
+    "pay": ("💳 پرداخت و کیف پول", ["card", "holder", "min_topup", "max_topup", "daily0", "daily1", "expire"]),
     "texts": ("📝 متن‌ها و فروشگاه", ["shop", "welcome", "support"]),
 }
 cache = {"at": 0.0, "price": 0}
@@ -172,7 +175,21 @@ db.execute("""CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY, name TEXT, blocked INTEGER DEFAULT 0, created REAL)""")
 for source in ("orders", "topups", "ledger", "sessions"):  # کاربران قبلی
     db.execute(f"INSERT OR IGNORE INTO users(id) SELECT DISTINCT user FROM {source}")
+try:  # شماره‌ی تأییدشده (احراز سطح ۱)
+    db.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+except sqlite3.OperationalError as e:
+    if "duplicate column" not in str(e):
+        raise
+for column in ("username TEXT", "verified REAL"):
+    try:
+        db.execute(f"ALTER TABLE users ADD COLUMN {column}")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e):
+            raise
+db.execute("""CREATE TABLE IF NOT EXISTS channels(
+    chat_id INTEGER PRIMARY KEY, title TEXT, link TEXT)""")
 FAILED = "❌ پردازش با خطا مواجه شد"
+ROUND_STEP = 1000  # قیمت‌ها رو به بالا به این مضرب رند می‌شوند
 
 MIN_PAY = 1000  # حداقل مبلغ قابل پرداخت بعد از تخفیف
 ADDRESS_PROMPT = (
@@ -220,6 +237,8 @@ def find_discount(code, uid, toman):
         if used >= max_uses:
             return 0, "😔 ظرفیت استفاده از این کد تکمیل شده است."
     off = toman * value // 100 if kind == "percent" else value
+    if toman - off >= MIN_PAY:
+        off = max(toman - round_up(toman - off), 0)  # مبلغ نهایی هم رند باشد
     if toman - off < MIN_PAY:
         return 0, "⚠️ این کد برای مبلغ این فاکتور قابل استفاده نیست."
     return off, None
@@ -275,7 +294,7 @@ async def make_quote(u, c, memo):
         return await u.effective_message.reply_text(
             f"⛔️ در حال حاضر فروش غیرفعال است.\n📞 پشتیبانی: {cfg('support')}")
     d = c.user_data
-    d.update(memo=memo, toman=int(d["amount"] * now), at=time.time())
+    d.update(memo=memo, toman=round_up(d["amount"] * now), at=time.time())
     d.pop("await_code", None)
     if d.get("code"):
         d["off"], error = find_discount(d["code"], u.effective_user.id, d["toman"])
@@ -336,6 +355,11 @@ def save(key, value):
     cache["at"] = 0.0  # قیمت دوباره حساب شود
 
 
+def round_up(toman):
+    """رند رو به بالا؛ مثلاً 219500 و 219767 ← 220000."""
+    return -(-int(toman) // ROUND_STEP) * ROUND_STEP
+
+
 async def price():
     """قیمت فروش هر GRAM به تومان؛ صفر یعنی فروش بسته است."""
     if cfg("sale") == "off":
@@ -355,7 +379,7 @@ async def price():
         rial = Decimal(stats["latest"])
         if rial <= 0:
             return 0
-        value = int(rial / 10 * (1 + Decimal(cfg("markup")) / 100))  # ریال به تومان + سود
+        value = round_up(rial / 10 * (1 + Decimal(cfg("markup")) / 100))  # ریال به تومان + سود
     except Exception:
         logging.exception("price fetch failed")
         return 0  # با قیمت قدیمی نمی‌فروشیم
@@ -465,6 +489,41 @@ def discount_note(oid):
     return f" (کد {code}: {off:,} تخفیف)" if code else ""
 
 
+def risk_report(uid):
+    """خلاصه‌ی پرونده‌ی کاربر و هشدارها، برای تصمیم‌گیری موقع تأیید رسید."""
+    name, username, phone, created = db.execute(
+        "SELECT name,username,phone,created FROM users WHERE id=?", (uid,)).fetchone()
+    stats_sql = "SELECT COUNT(*), COALESCE(SUM(toman),0) FROM {} WHERE user=? AND status=?"
+    ok_count, ok_sum = db.execute(stats_sql.format("topups"), (uid, "approved")).fetchone()
+    bad_count = db.execute(stats_sql.format("topups"), (uid, "rejected")).fetchone()[0]
+    buy_count, buy_sum = db.execute(stats_sql.format("orders"), (uid, "sent")).fetchone()
+    shared = db.execute(
+        "SELECT COUNT(DISTINCT user) FROM orders WHERE user!=? AND address IN "
+        "(SELECT address FROM orders WHERE user=?)", (uid, uid)).fetchone()[0]
+    warnings = []
+    if not phone:
+        warnings.append("احراز هویت نشده")
+    if not ok_count:
+        warnings.append("اولین شارژ این کاربر است")
+    if created and time.time() - created < 86400:
+        warnings.append("کمتر از ۲۴ ساعت از عضویت گذشته")
+    if bad_count:
+        warnings.append(f"{bad_count} شارژ ردشده دارد")
+    if shared:
+        warnings.append(f"آدرس ولت او با {shared} کاربر دیگر مشترک است")
+    head = "🚨 هشدارها:\n• " + "\n• ".join(warnings) if warnings else "🟢 مورد مشکوکی در سابقه دیده نشد"
+    return (f"{head}\n\n👤 {(name or 'بدون نام')[:40]} | {'@' + username if username else 'بدون یوزرنیم'}\n"
+            f"🆔 {uid}\n📱 {phone or '—'}\n📅 عضویت: {when(created)}\n"
+            f"👛 موجودی: {balance(uid):,} | امروز: {paid_today(uid):,}\n"
+            f"➕ شارژ موفق: {ok_count} ({ok_sum:,})\n🧾 خرید موفق: {buy_count} ({buy_sum:,})")
+
+
+def profile_row(uid):
+    return [B("👤 پرونده", f"adm:user_{uid}", "primary"),
+            B("🧾 رسیدها", f"adm:rcpt_{uid}", "primary"),
+            B("✉️ پیام", f"s:reply_{uid}")]
+
+
 async def show_order(bot, oid):
     """رسید و دکمه‌های سفارش را برای ادمین می‌فرستد."""
     user, amount, toman, address, status, file_id, kind, note, memo = db.execute(
@@ -475,7 +534,8 @@ async def show_order(bot, oid):
     caption += ("⚠️ اول واریز را در حساب بانکی چک کن، نه فقط عکس."
                 if status == "review" else
                 "⚠️ قبل از هر کاری کیف پول را در Tonviewer چک کن.")
-    markup = buttons(oid, status)
+    caption = (caption + "\n\n" + risk_report(user))[:1024]  # سقف کپشن تلگرام
+    markup = Kb(list(buttons(oid, status).inline_keyboard) + [profile_row(user)])
     try:
         if file_id:
             send = bot.send_document if kind == "document" else bot.send_photo
@@ -486,13 +546,23 @@ async def show_order(bot, oid):
         logging.exception("could not show order %s to admin; use admin panel", oid)
 
 
+MENU = {stretch(label): (key, style) for label, key, style in (
+    ("🛒 خـریـد مـحـصـول", "shop", "success"),
+    ("👛 کـیـف پـول", "wallet", "primary"),
+    ("📞 پـشـتـیـبـانـی", "support", "primary"),
+    ("⚙️ پـنـل ادمـیـن", "admin", None))}
+CANCEL_VERIFY = "❌ انصراف از احراز هویت"
+
+
+def KB(label, style=None, **kw):
+    """دکمه‌ی کیبورد پایین صفحه."""
+    return KeyboardButton(label, api_kwargs={"style": style} if style else None, **kw)
+
+
 def menu(uid):
-    rows = [[B("🛒 خـریـد مـحـصـول", "m:shop", "success")],
-            [B("👛 کـیـف پـول", "w:home", "primary")],
-            [B("📞 پـشـتـیـبـانـی", "m:support", "primary")]]
-    if uid == ADMIN:
-        rows.append([B("⚙️ پـنـل ادمـیـن", "m:admin")])
-    return Kb(rows)
+    rows = [[KB(label, style)] for label, (key, style) in MENU.items()
+            if key != "admin" or uid == ADMIN]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
 HOME = [B("🔙 بــرگـشـت", "m:home")]
@@ -515,7 +585,19 @@ async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
 async def menu_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
     await q.answer()
-    key, uid = q.data.split(":")[1], q.from_user.id
+    await open_menu(u, c, q.data.split(":")[1])
+
+
+async def menu_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """دکمه‌های کیبورد اصلی."""
+    key = MENU[u.message.text][0]
+    if key == "wallet":
+        return await show_wallet(u, c)
+    await open_menu(u, c, key)
+
+
+async def open_menu(u: Update, c: ContextTypes.DEFAULT_TYPE, key):
+    uid = u.effective_user.id
     reply = u.effective_message.reply_text
     c.user_data.clear()
     if key == "admin" and uid == ADMIN:
@@ -561,6 +643,8 @@ def panel():
              B("👥 کاربران", "adm:users", "success")],
             [B("📊 گزارش فروش", "adm:stats", "success"),
              B("👛 موجودی ولت بات", "adm:wallet", "success")],
+            [B("📢 کانال‌های عضویت اجباری", "adm:channels", "primary")],
+            [B("🩺 استعلام وضعیت", "adm:health", "success")],
             HOME]
     return (f"⚙️ پنل ادمین {cfg('shop')}\n\n"
             f"{'🟢' if sale else '🔴'} فروش: {'باز' if sale else 'بسته'}\n"
@@ -600,19 +684,92 @@ def stats():
     return "\n".join(lines)
 
 
+def when(stamp):
+    """تاریخ و ساعت تهران (میلادی)."""
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(stamp + 12600)) if stamp else "—"
+
+
 def user_card(uid):
-    row = db.execute("SELECT name,blocked FROM users WHERE id=?", (uid,)).fetchone()
+    row = db.execute("SELECT name,username,phone,blocked,created,verified FROM users WHERE id=?",
+                     (uid,)).fetchone()
     if not row:
-        return "❌ کاربری با این آیدی پیدا نشد.", Kb([BACK])
-    name, blocked = row
-    count = db.execute("SELECT COUNT(*) FROM orders WHERE user=? AND status='sent'", (uid,)).fetchone()[0]
-    keys = Kb([[B("➕➖ تغییر موجودی", f"adm:adjust_{uid}", "primary")],
+        return "❌ کاربری با این مشخصات پیدا نشد.", Kb([BACK])
+    name, username, phone, blocked, created, verified = row
+    count, spent = db.execute("SELECT COUNT(*), COALESCE(SUM(toman),0) FROM orders "
+                              "WHERE user=? AND status='sent'", (uid,)).fetchone()
+    top_count, top_sum = db.execute("SELECT COUNT(*), COALESCE(SUM(toman),0) FROM topups "
+                                    "WHERE user=? AND status='approved'", (uid,)).fetchone()
+    rejected = db.execute("SELECT COUNT(*) FROM topups WHERE user=? AND status='rejected'",
+                          (uid,)).fetchone()[0]
+    tops = db.execute("SELECT id,toman,status,created FROM topups WHERE user=? "
+                      "AND status NOT IN ('waiting','cancelled') ORDER BY id DESC LIMIT 5", (uid,)).fetchall()
+    orders = db.execute("SELECT id,amount,status,address,created FROM orders WHERE user=? "
+                        "ORDER BY id DESC LIMIT 5", (uid,)).fetchall()
+    states = {"approved": "✅", "rejected": "❌", "review": "⏳", "sent": "✅",
+              "sending": "⏳", "check": "⚠️"}
+    body = (f"👤 {name or 'بدون نام'}\n🆔 {uid}\n🔗 {'@' + username if username else 'بدون یوزرنیم'}\n"
+            f"📱 {phone or 'احراز نشده'}\n🔐 تاریخ احراز: {when(verified)}\n📅 عضویت: {when(created)}\n"
+            f"{'⛔️ مسدود' if blocked else '🟢 فعال'}\n\n"
+            f"👛 موجودی: {balance(uid):,} تومان\n📊 واریز امروز: {paid_today(uid):,} تومان\n"
+            f"➕ شارژ تأییدشده: {top_count} بار، {top_sum:,} تومان\n❌ شارژ ردشده: {rejected}\n"
+            f"🧾 خرید موفق: {count} بار، {spent:,} تومان")
+    if tops:
+        body += "\n\n💳 آخرین شارژها:\n" + "\n".join(
+            f"{states.get(s, s)} #{i} | {t:,} | {when(d)}" for i, t, s, d in tops)
+    if orders:
+        body += "\n\n💎 آخرین خریدها:\n" + "\n".join(
+            f"{states.get(s, s)} #{i} | {m} GRAM | {when(d)}\n{ad}" for i, m, s, ad, d in orders)
+    keys = Kb([[B("➕➖ تغییر موجودی", f"adm:adjust_{uid}", "primary"),
+                B("🧾 رسیدها", f"adm:rcpt_{uid}", "primary")],
                [B("✅ رفع مسدودی" if blocked else "⛔️ مسدود کردن",
                   f"adm:{'unblock' if blocked else 'block'}_{uid}",
                   "success" if blocked else "danger")],
                BACK])
-    return (f"👤 {name or 'بدون نام'}\n🆔 {uid}\n👛 موجودی: {balance(uid):,} تومان\n"
-            f"🧾 خرید موفق: {count}\n{'⛔️ مسدود' if blocked else '🟢 فعال'}"), keys
+    return body, keys
+
+
+def user_list(page):
+    size = 10
+    rows = db.execute("SELECT id,name,phone FROM users ORDER BY created DESC LIMIT ? OFFSET ?",
+                      (size + 1, page * size)).fetchall()
+    keys = [[Btn(f"{'✅' if phone else '▫️'} {name or uid} | {phone or uid}",
+                 callback_data=f"adm:user_{uid}")] for uid, name, phone in rows[:size]]
+    nav = []
+    if page:
+        nav.append(B("⬅️ قبلی", f"adm:list_{page - 1}"))
+    if len(rows) > size:
+        nav.append(B("بعدی ➡️", f"adm:list_{page + 1}"))
+    if nav:
+        keys.append(nav)
+    keys.append(BACK)
+    return f"📇 لیست کاربران، صفحه {page + 1}\n✅ = احراز شده", Kb(keys)
+
+
+def find_user(value):
+    """جستجو با آیدی عددی، @یوزرنیم یا شماره موبایل."""
+    value = value.strip()
+    value = value.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+    phone = iran_phone(re.sub(r"^0(?=9)", "98", value))
+    if phone:
+        row = db.execute("SELECT id FROM users WHERE phone=?", (phone,)).fetchone()
+    elif value.startswith("@"):
+        row = db.execute("SELECT id FROM users WHERE lower(username)=?", (value[1:].lower(),)).fetchone()
+    else:
+        return int(value) if value.isdecimal() and len(value) < 19 else 0
+    return row[0] if row else 0
+
+
+async def show_receipts(bot, uid):
+    rows = db.execute("SELECT id,toman,status,created,file_id,kind FROM topups WHERE user=? "
+                      "AND file_id IS NOT NULL ORDER BY id DESC LIMIT 5", (uid,)).fetchall()
+    if not rows:
+        return await tell(bot, ADMIN, "📭 رسیدی از این کاربر ثبت نشده است.")
+    for tid, toman, status, created, file_id, kind in rows:
+        send = bot.send_document if kind == "document" else bot.send_photo
+        try:
+            await send(ADMIN, file_id, caption=f"#{tid} | {toman:,} تومان | {status}\n{when(created)}")
+        except Exception:
+            logging.exception("could not show receipt %s", tid)
 
 
 async def broadcast(bot, message):
@@ -639,6 +796,16 @@ async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
     if key == "discounts":
         return await show_discounts(c.bot)
+    if key == "health":
+        await show("⏳ در حال استعلام...")
+        return await show(await health_report(c), Kb([[B("🔄 استعلام دوباره", "adm:health", "success")], BACK]))
+    if key == "channels":
+        return await show_channels(c.bot)
+    if key == "addchannel":
+        c.user_data["edit"] = "channel"
+        return await show("📢 اول ربات را در کانال ادمین کن (با دسترسی دعوت کاربران).\n"
+                          "بعد یوزرنیم کانال (@name) یا آیدی عددی آن (-100...) را بفرست، "
+                          "یا یک پست از کانال را فوروارد کن.", cancel)
     if key == "newcode":
         c.user_data["edit"] = "discount"
         return await show("🎟 کد را به این شکل بفرست:\nکد  مقدار  تعداد(اختیاری)\n\n"
@@ -658,11 +825,12 @@ async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if key == "users":
         total, blocked = db.execute("SELECT COUNT(*), COALESCE(SUM(blocked),0) FROM users").fetchone()
         return await show(f"👥 کاربران: {total}\n⛔️ مسدود: {blocked}", Kb([
-            [B("🔎 جستجوی کاربر", "adm:finduser", "primary")],
+            [B("🔎 جستجوی کاربر", "adm:finduser", "primary"),
+             B("📇 لیست کاربران", "adm:list_0", "primary")],
             [B("📣 پیام همگانی", "adm:broadcast", "success")], BACK]))
     if key == "finduser":
         c.user_data["edit"] = "finduser"
-        return await show("🔎 آیدی عددی کاربر را بفرست.", cancel)
+        return await show("🔎 آیدی عددی، @یوزرنیم یا شماره موبایل کاربر را بفرست.", cancel)
     if key == "broadcast":
         c.user_data["edit"] = "broadcast"
         return await show("📣 متن پیام همگانی را بفرست.", cancel)
@@ -672,6 +840,12 @@ async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         c.application.create_task(broadcast(c.bot, draft))
         return await show("⏳ ارسال همگانی شروع شد.", Kb([BACK]))
     action, _, target = key.partition("_")
+    if action == "list":
+        return await show(*user_list(int(target)))
+    if action == "user":
+        return await show(*user_card(int(target)))
+    if action == "rcpt":
+        return await show_receipts(c.bot, int(target))
     if action == "adjust":
         c.user_data.update(edit="adjust", target=int(target))
         return await show("➕➖ مبلغ را به تومان بفرست.\nمثال: 50000 برای افزایش، -50000 برای کسر", cancel)
@@ -705,6 +879,10 @@ async def admin_input(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
         c.user_data["broadcast"] = value
         return await reply(f"👀 پیش‌نمایش:\n\n{value}", reply_markup=Kb([
             [B("📣 ارسال به همه", "adm:sendall", "success")], BACK]))
+    if kind == "finduser":
+        c.user_data.clear()
+        body, keys = user_card(find_user(value))
+        return await reply(body, reply_markup=keys)
     try:
         number = int(value.replace(",", "").replace("٬", ""))
         if abs(number) > 10**10:
@@ -747,11 +925,12 @@ async def set_value(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
             raise InvalidOperation
         elif key == "welcome" and len(value) > 1000:
             raise InvalidOperation
-        elif key in ("min_topup", "max_topup", "expire", "quote", "daily"):
+        elif key in ("min_topup", "max_topup", "expire", "quote", "daily0", "daily1"):
             number = int(value.replace(",", "").replace("٬", ""))
             low, high = {"min_topup": (1000, int(cfg("max_topup"))),
                          "max_topup": (int(cfg("min_topup")), 10**10),
-                         "expire": (5, 1440), "quote": (1, 60), "daily": (0, 10**10)}[key]
+                         "expire": (5, 1440), "quote": (1, 60),
+                         "daily0": (0, 10**10), "daily1": (0, 10**10)}[key]
             if not low <= number <= high:
                 raise InvalidOperation
             value = str(number)
@@ -800,6 +979,194 @@ async def delete_discount(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await show_discounts(c.bot)
 
 
+# ---------- استعلام وضعیت ----------
+async def health_report(c):
+    """همه‌ی سرویس‌های متصل را فقط می‌خواند؛ چیزی تغییر نمی‌دهد."""
+    lines, problems = [], []
+
+    def add(ok, name, detail):
+        lines.append(f"{'✅' if ok else '❌'} {name}: {detail}")
+        if not ok:
+            problems.append(name)
+
+    async def check(name, probe):
+        start = time.time()
+        try:
+            ok, detail = await asyncio.wait_for(probe(), 15)
+            add(ok, name, f"{detail} ({int((time.time() - start) * 1000)}ms)")
+        except Exception as e:  # متن خطا ممکن است اطلاعات محرمانه داشته باشد
+            logging.exception("health check failed: %s", name)
+            add(False, name, f"خطا ({type(e).__name__})")
+
+    async def telegram():
+        me = await c.bot.get_me()
+        return True, f"@{me.username}"
+
+    async def database():
+        users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        return True, f"وصل، {users} کاربر"
+
+    async def nobitex():
+        async with httpx.AsyncClient(timeout=10) as http:
+            r = await http.get("https://apiv2.nobitex.ir/market/stats",
+                               params={"srcCurrency": SYMBOL, "dstCurrency": "rls"},
+                               headers={"User-Agent": "TraderBot/TonSaleBot-1.0"})
+        r.raise_for_status()
+        market = r.json()["stats"][f"{SYMBOL}-rls"]
+        if market.get("isClosed") or Decimal(market["latest"]) <= 0:
+            return False, "بازار بسته یا قیمت نامعتبر"
+        raw = Decimal(market["latest"]) / 10
+        sale = round_up(raw * (1 + Decimal(cfg("markup")) / 100))
+        return True, f"بازار {int(raw):,} | فروش {sale:,} تومان"
+
+    async def ton_wallet():
+        wallet = c.application.bot_data["wallet"]
+        await wallet.refresh()
+        have = Decimal(wallet.balance) / 10**9
+        need = Decimal(cfg("max")) + Decimal(FEE) / 10**9
+        note = "" if have >= need else f" ⚠️ کمتر از حداکثر خرید ({cfg('max')})"
+        return wallet.balance >= nano(cfg("min")) + FEE, (
+            f"{have} GRAM{note}\n📍 {wallet.address.to_str(is_bounceable=False)}")
+
+    async def tonapi():
+        async with httpx.AsyncClient(timeout=10) as http:
+            r = await http.get(f"https://{'testnet.' if TESTNET else ''}tonapi.io/v2/status")
+        return r.status_code == 200, f"کد {r.status_code}"
+
+    for name, probe in (("تلگرام", telegram), ("دیتابیس Turso", database), ("نوبیتکس", nobitex),
+                        ("ولت (Toncenter)", ton_wallet), ("TonAPI (لینک تراکنش)", tonapi)):
+        await check(name, probe)
+
+    for cid, title in db.execute("SELECT chat_id,title FROM channels").fetchall():
+        async def channel():
+            me = await c.bot.get_chat_member(cid, c.bot.id)
+            ok = me.status == "administrator"
+            return ok, "ربات ادمین است" if ok else "ربات ادمین نیست"
+        await check(f"کانال {title}", channel)
+
+    card = re.search(r"(?:\d[ -]?){15}\d", cfg("card"))
+    digits = [int(ch) for ch in re.sub(r"\D", "", card.group())] if card else []
+    luhn = sum(digits[-1::-2]) + sum(sum(divmod(2 * d, 10)) for d in digits[-2::-2])
+    add(bool(digits) and luhn % 10 == 0, "شماره کارت",
+        f"…{''.join(map(str, digits[-4:]))} به نام {cfg('holder')}" if digits and luhn % 10 == 0
+        else "نامعتبر، از پنل بررسی کن")
+
+    def count(sql):
+        return db.execute(sql).fetchone()[0]
+
+    info = (f"🌐 شبکه: {'⚠️ TESTNET (آزمایشی)' if TESTNET else 'MAINNET (واقعی)'}\n"
+            f"🛒 فروش: {'باز' if cfg('sale') != 'off' else '⛔️ بسته'}\n"
+            f"💳 شارژ: {'باز' if cfg('topup') != 'off' else '⛔️ بسته'}\n"
+            f"⏳ شارژ منتظر تأیید: {count('''SELECT COUNT(*) FROM topups WHERE status='review' ''')}\n"
+            f"⏳ سفارش در حال ارسال: {count('''SELECT COUNT(*) FROM orders WHERE status='sending' ''')}\n"
+            f"⚠️ سفارش منتظر بررسی: {count('''SELECT COUNT(*) FROM orders WHERE status IN ('check','review')''')}")
+    head = "❌ مشکل در: " + "، ".join(problems) if problems else "🟢 همه‌ی سرویس‌ها پاسخ دادند"
+    return f"🩺 استعلام وضعیت | {when(time.time())}\n{head}\n\n" + "\n".join(lines) + "\n\n" + info
+
+
+# ---------- عضویت اجباری ----------
+async def show_channels(bot):
+    rows = db.execute("SELECT chat_id,title FROM channels ORDER BY title").fetchall()
+    keys = [[Btn(f"🗑 حذف {title}", callback_data=f"chan:del:{cid}",
+                 api_kwargs={"style": "danger"})] for cid, title in rows]
+    keys.append([B("➕ افزودن کانال", "adm:addchannel", "success")])
+    keys.append(BACK)
+    names = "\n".join(f"▫️ {title} ({cid})" for cid, title in rows) or "📭 کانالی ثبت نشده است."
+    await tell(bot, ADMIN, "📢 کانال‌های عضویت اجباری\n\n" + names, reply_markup=Kb(keys))
+
+
+async def add_channel(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    m = u.message
+    origin = getattr(m.forward_origin, "chat", None)
+    value = (m.text or "").strip()
+    if not origin:
+        value = re.sub(r"^(https?://)?t\.me/", "@", value)
+        if not re.fullmatch(r"@[A-Za-z0-9_]{4,32}|-100\d+", value):
+            return await m.reply_text("❌ @یوزرنیم، آیدی عددی یا پست فورواردی از کانال بفرست.")
+    try:
+        chat = await c.bot.get_chat(origin.id if origin else value)
+        me = await c.bot.get_chat_member(chat.id, c.bot.id)
+        if me.status != "administrator":
+            return await m.reply_text("❌ ربات در این کانال ادمین نیست. اول ادمینش کن و دوباره بفرست.")
+        if chat.username:
+            link = f"https://t.me/{chat.username}"
+        else:
+            link = (await c.bot.create_chat_invite_link(chat.id)).invite_link
+    except Exception:
+        logging.exception("could not add channel")
+        return await m.reply_text("❌ کانال در دسترس نیست. ربات را ادمین کن (با دسترسی دعوت) و دوباره بفرست.")
+    db.execute("INSERT OR REPLACE INTO channels VALUES(?,?,?)", (chat.id, chat.title, link))
+    c.application.bot_data.pop("joined", None)
+    c.user_data.clear()
+    await m.reply_text(f"✅ کانال «{chat.title}» اضافه شد.")
+    await show_channels(c.bot)
+
+
+async def delete_channel(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    await q.answer()
+    if q.from_user.id == ADMIN:
+        db.execute("DELETE FROM channels WHERE chat_id=?", (int(q.data.split(":")[2]),))
+        c.application.bot_data.pop("joined", None)
+        await show_channels(c.bot)
+
+
+async def missing_channels(c, uid):
+    """کانال‌هایی که کاربر هنوز عضوشان نیست."""
+    cache_ = c.application.bot_data.setdefault("joined", {})
+    if cache_.get(uid, 0) > time.time():
+        return []
+    missing = []
+    for cid, title, link in db.execute("SELECT chat_id,title,link FROM channels").fetchall():
+        try:
+            member = await c.bot.get_chat_member(cid, uid)
+            joined = (member.status in ("member", "administrator", "creator")
+                      or (member.status == "restricted" and member.is_member))
+        except BadRequest as e:
+            reason = str(e).lower()
+            joined = not ("user not found" in reason or "participant" in reason)
+            if joined:  # مشکل از تنظیم کانال است؛ همه‌ی کاربران قفل نشوند
+                await warn_channel(c, title, e)
+        except Exception as e:
+            joined = True
+            await warn_channel(c, title, e)
+        if not joined:
+            missing.append((title, link))
+    if not missing:
+        cache_[uid] = time.time() + 60
+    return missing
+
+
+async def warn_channel(c, title, error):
+    logging.warning("membership check failed for %s: %s", title, error)
+    if time.time() - c.application.bot_data.get("warned", 0) > 3600:
+        c.application.bot_data["warned"] = time.time()
+        await tell(c.bot, ADMIN, f"⚠️ عضویت کانال «{title}» بررسی نشد. ادمین بودن ربات را چک کن.")
+
+
+async def require_join(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    if not (q or u.message) or not u.effective_chat or u.effective_chat.type != "private":
+        return
+    uid, checking = u.effective_user.id, bool(q and q.data == "join:check")
+    missing = [] if uid == ADMIN else await missing_channels(c, uid)
+    if not missing:
+        if checking:
+            await q.answer("✅ عضویت تأیید شد.")
+            await c.bot.send_message(uid, welcome(), parse_mode="HTML", reply_markup=menu(uid))
+            raise ApplicationHandlerStop
+        return
+    if q:
+        await q.answer("❌ هنوز در همه‌ی کانال‌ها عضو نشده‌اید." if checking else None,
+                       show_alert=checking)
+    if not checking:
+        keys = [[Btn(f"📢 {title}", url=link)] for title, link in missing]
+        keys.append([B("✅ عضو شدم", "join:check", "success")])
+        await tell(c.bot, uid, "🔒 برای استفاده از ربات ابتدا در کانال‌های زیر عضو شوید، "
+                               "سپس «عضو شدم» را بزنید:", reply_markup=Kb(keys))
+    raise ApplicationHandlerStop
+
+
 async def show_pending(bot):
     rows = db.execute("SELECT id FROM orders WHERE status IN ('review','check') "
                       "ORDER BY id LIMIT 20").fetchall()
@@ -813,6 +1180,8 @@ async def show_pending(bot):
 
 
 async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id == ADMIN and c.user_data.get("edit") == "channel":
+        return await add_channel(u, c)
     if await relay(u, c):
         return
     msg, data = u.message.text.strip(), c.user_data
@@ -931,22 +1300,83 @@ async def create_order(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- شارژ کیف پول ----------
+def iran_phone(value):
+    """موبایل ایران را به شکل +989xxxxxxxxx برمی‌گرداند؛ در غیر این صورت None."""
+    found = re.fullmatch(r"(?:\+|00)?98(9\d{9})", re.sub(r"[ -]", "", value or ""))
+    return "+98" + found.group(1) if found else None
+
+
+def phone_of(uid):
+    row = db.execute("SELECT phone FROM users WHERE id=?", (uid,)).fetchone()
+    return row[0] if row else None
+
+
+def daily_cap(uid):
+    return int(cfg("daily1" if phone_of(uid) else "daily0"))
+
+
+def cap_text(cap):
+    return f"{cap:,} تومان" if cap else "نامحدود"
+
+
+async def show_wallet(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    c.user_data.clear()
+    uid = u.effective_user.id
+    rows = db.execute("SELECT amount,ref FROM ledger WHERE user=? ORDER BY id DESC LIMIT 5",
+                      (uid,)).fetchall()
+    names = {"top": "➕ شارژ", "buy": "🛒 خرید", "refund": "↩️ برگشت وجه", "adm": "🛠 اصلاح پشتیبانی"}
+    history = "\n".join(f"{names[ref.split(':')[0]]}: {abs(a):,} تومان" for a, ref in rows)
+    verified = bool(phone_of(uid))
+    keys = [[B("➕ شارژ کیف پول", "w:charge", "success")]]
+    if not verified:
+        keys.append([B("🔐 احراز هویت", "w:verify", "primary")])
+    keys.append(HOME)
+    await u.effective_message.reply_text(
+        f"👛 <b>کیف پول شما</b>\n\n💰 موجودی: <b>{balance(uid):,}</b> تومان\n"
+        f"🔐 احراز هویت: {'سطح ۱ ✅' if verified else 'انجام نشده'}\n"
+        f"📊 سقف شارژ روزانه: {cap_text(daily_cap(uid))}"
+        + (f"\n\n📜 آخرین تراکنش‌ها:\n{history}" if history else ""),
+        parse_mode="HTML", reply_markup=Kb(keys))
+
+
+async def contact(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if await relay(u, c):
+        return
+    m, uid = u.message, u.effective_user.id
+    if m.contact.user_id != uid:  # شماره‌ی شخص دیگر پذیرفته نمی‌شود
+        return await m.reply_text("❌ فقط شماره‌ی خودتان را با دکمه‌ی «اشتراک شماره‌ی من» بفرستید.")
+    phone = iran_phone(m.contact.phone_number)
+    if not phone:
+        return await m.reply_text("❌ فقط شماره‌ی موبایل ایران (98+) قبول است.", reply_markup=menu(uid))
+    db.execute("UPDATE users SET phone=?, verified=? WHERE id=?", (phone, time.time(), uid))
+    await m.reply_text(
+        f"✅ احراز هویت سطح ۱ انجام شد.\n📈 سقف شارژ روزانه‌ی شما: {cap_text(daily_cap(uid))}",
+        reply_markup=menu(uid))
+
+
+async def cancel_verify(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await u.message.reply_text("انصراف دادید.", reply_markup=menu(u.effective_user.id))
+
+
 async def wallet_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
     await q.answer()
     action, uid = q.data.split(":")[1], q.from_user.id
     reply = u.effective_message.reply_text
     if action == "home":
+        return await show_wallet(u, c)
+    if action == "verify":
         c.user_data.clear()
-        rows = db.execute("SELECT amount,ref FROM ledger WHERE user=? ORDER BY id DESC LIMIT 5",
-                          (uid,)).fetchall()
-        names = {"top": "➕ شارژ", "buy": "🛒 خرید", "refund": "↩️ برگشت وجه", "adm": "🛠 اصلاح پشتیبانی"}
-        history = "\n".join(f"{names[ref.split(':')[0]]}: {abs(a):,} تومان" for a, ref in rows)
+        if phone_of(uid):
+            return await reply("✅ احراز هویت سطح ۱ شما قبلاً انجام شده است.", reply_markup=menu(uid))
         return await reply(
-            f"👛 <b>کیف پول شما</b>\n\n💰 موجودی: <b>{balance(uid):,}</b> تومان"
-            + (f"\n\n📜 آخرین تراکنش‌ها:\n{history}" if history else ""),
-            parse_mode="HTML",
-            reply_markup=Kb([[B("➕ شارژ کیف پول", "w:charge", "success")], HOME]))
+            "🔐 <b>احراز هویت سطح ۱</b>\n\n"
+            "دکمه‌ی «اشتراک شماره‌ی من» در پایین صفحه را بزنید.\n"
+            "🇮🇷 فقط شماره‌ی ایران قبول است. شماره برای امنیت و جلوگیری از کلاهبرداری ذخیره می‌شود.\n"
+            f"📈 سقف شارژ روزانه بعد از احراز: <b>{cap_text(int(cfg('daily1')))}</b>",
+            parse_mode="HTML", reply_markup=ReplyKeyboardMarkup(
+                [[KB("📱 اشتراک شماره‌ی من", "success", request_contact=True)],
+                 [KB(CANCEL_VERIFY, "danger")]], resize_keyboard=True, one_time_keyboard=True))
     if action == "drop":
         db.execute("UPDATE topups SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
         c.user_data.pop("topup", None)
@@ -986,11 +1416,13 @@ async def topup_amount(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
         c.user_data.pop("topup", None)
         return await u.message.reply_text("⛔️ شارژ کیف پول فعلاً غیرفعال است.", reply_markup=menu(uid))
     toman = int(number)
-    today, cap = paid_today(uid), int(cfg("daily"))
+    today, cap = paid_today(uid), daily_cap(uid)
     if cap and today + toman > cap:
         return await u.message.reply_text(
-            f"⚠️ سقف باقیمانده‌ی امروز شما {max(cap - today, 0):,} تومان است.",
-            reply_markup=Kb([[B("↩️ بازگشت", "w:drop", "danger")]]))
+            f"⚠️ سقف باقیمانده‌ی امروز شما {max(cap - today, 0):,} تومان است."
+            + ("" if phone_of(uid) else "\n🔐 با احراز هویت سقف شما بیشتر می‌شود."),
+            reply_markup=Kb(([] if phone_of(uid) else [[B("🔐 احراز هویت", "w:verify", "success")]])
+                            + [[B("↩️ بازگشت", "w:drop", "danger")]]))
     db.execute("UPDATE topups SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
     tid = db.execute("INSERT INTO topups(user,toman,status,created) VALUES(?,?,'waiting',?)",
                      (uid, toman, time.time())).lastrowid
@@ -1022,9 +1454,11 @@ async def topup_amount(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
 async def show_topup(bot, tid):
     user, toman, file_id, kind, note = db.execute(
         "SELECT user,toman,file_id,kind,note FROM topups WHERE id=?", (tid,)).fetchone()
-    caption = (f"➕ شارژ کیف پول #{tid}\n👤 کاربر: {user}\n📝 {note or ''}\n💰 {toman:,} تومان\n\n"
-               "⚠️ اول واریز را در حساب بانکی چک کن، نه فقط عکس.")
-    keys = Kb([[B("✅ تأیید شارژ", f"tok:{tid}", "success"), B("❌ رد", f"tno:{tid}", "danger")]])
+    caption = (f"➕ شارژ کیف پول #{tid}\n💰 {toman:,} تومان\n📝 {note or ''}\n"
+               "⚠️ واریز را در حساب بانکی چک کن (مبلغ، ساعت، نام واریزکننده)، نه فقط عکس.\n\n"
+               + risk_report(user))[:1024]
+    keys = Kb([[B("✅ تأیید شارژ", f"tok:{tid}", "success"), B("❌ رد", f"tno:{tid}", "danger")],
+               profile_row(user)])
     try:
         send = bot.send_document if kind == "document" else bot.send_photo
         await send(ADMIN, file_id, caption=caption, reply_markup=keys)
@@ -1108,6 +1542,8 @@ async def relay(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 async def other_message(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id == ADMIN and c.user_data.get("edit") == "channel":
+        return await add_channel(u, c)
     await relay(u, c)
 
 
@@ -1121,15 +1557,19 @@ async def load_state(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if u.effective_user is None:
         return
     who = u.effective_user
-    db.execute("INSERT INTO users(id,name,created) VALUES(?,?,?) "
-               "ON CONFLICT(id) DO UPDATE SET name=excluded.name",
-               (who.id, who.full_name, time.time()))
+    db.execute("INSERT INTO users(id,name,username,created) VALUES(?,?,?,?) "
+               "ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username",
+               (who.id, who.full_name, who.username, time.time()))
     if who.id != ADMIN and db.execute("SELECT blocked FROM users WHERE id=?", (who.id,)).fetchone()[0]:
         if u.callback_query:
             await u.callback_query.answer("⛔️ دسترسی شما مسدود است.", show_alert=True)
         raise ApplicationHandlerStop
-    if c.user_data:
-        return
+    if not c.user_data:
+        restore_session(u, c)
+    await require_join(u, c)
+
+
+def restore_session(u: Update, c: ContextTypes.DEFAULT_TYPE):
     row = db.execute("SELECT data FROM sessions WHERE user=?", (u.effective_user.id,)).fetchone()
     if row:
         c.user_data.update(json.loads(row[0]))
@@ -1143,6 +1583,8 @@ async def store_state(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 async def receipt(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id == ADMIN and c.user_data.get("edit") == "channel":
+        return await add_channel(u, c)
     if await relay(u, c):
         return
     who, m = u.effective_user, u.message
@@ -1298,7 +1740,7 @@ def main():
     app.add_handler(TypeHandler(Update, load_state), group=-1)
     app.add_handler(TypeHandler(Update, store_state), group=1)
     app.add_handler(CommandHandler("start", start, private))
-    app.add_handler(CallbackQueryHandler(wallet_button, pattern=r"^w:(home|charge|drop|back)$"))
+    app.add_handler(CallbackQueryHandler(wallet_button, pattern=r"^w:(home|charge|drop|back|verify)$"))
     app.add_handler(CallbackQueryHandler(decide_topup, pattern=r"^(tok|tno):\d+$"))
     app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^m:(home|shop|buy|support|admin)$"))
     app.add_handler(CallbackQueryHandler(
@@ -1309,6 +1751,10 @@ def main():
     app.add_handler(CallbackQueryHandler(no_memo, pattern=r"^nomemo$"))
     app.add_handler(CallbackQueryHandler(
         decide, pattern=r"^(ok|no|done|ask|again):\d+$", block=False))
+    app.add_handler(CallbackQueryHandler(delete_channel, pattern=r"^chan:del:-?\d+$"))
+    app.add_handler(MessageHandler(private & filters.Text(list(MENU)), menu_text))
+    app.add_handler(MessageHandler(private & filters.Text([CANCEL_VERIFY]), cancel_verify))
+    app.add_handler(MessageHandler(private & filters.CONTACT, contact))
     app.add_handler(MessageHandler(
         private & (filters.PHOTO | filters.Document.IMAGE | filters.Document.PDF), receipt))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, text))
