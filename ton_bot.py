@@ -274,6 +274,8 @@ async def show_quote(u, c):
     if off:
         rows.append([f"🎟 تخفیف ({esc(d['code'])})", f"{off:,} تومان"])
     rows.append(["💳 مبلغ نهایی", f"{d['toman'] - off:,} تومان"])
+    until = time.gmtime(d["at"] + int(cfg("quote")) * 60 + 12600)  # ساعت تهران
+    rows.append(["🔒 قیمت ثابت تا ساعت", time.strftime("%H:%M", until)])
     address = f"<code>{esc(d['address'])}</code>"
     guide = "در صورت صحت اطلاعات، دکمه‌ی «تأیید» را بزنید."
     rich = (table("🧾 فاکتور خرید ارز تون", rows, ["📊 مشخصه", "📋 اطلاعات"])
@@ -574,6 +576,7 @@ def menu(uid):
 
 HOME = [B("🔙 بــرگـشـت", "m:home")]
 CANCEL = Kb([[B("❌ انـصـراف", "m:home", "danger")]])
+AMOUNT_KEYS = Kb([[B("🧮 محاسبه با موجودی من", "amt:calc", "primary")], *CANCEL.inline_keyboard])
 HOME_TEXT = ("🛒 وقتشه محصولت رو انتخاب کنی !\n\n"
              "🚀 تمامی سفارشات با بالاترین سرعت و همراه با پشتیبانی کامل انجام می‌شن "
              "تا تجربه‌ای مطمئن و بی‌دغدغه داشته باشی !\n\n"
@@ -643,7 +646,7 @@ async def open_menu(u: Update, c: ContextTypes.DEFAULT_TYPE, key):
             f"💎 <b>تون‌کوین (GRAM) — کیف پول شخصی</b>\n\n"
             f"💰 قیمت هر واحد: <b>{now:,}</b> تومان\n"
             f"🔢 حداقل: {cfg('min')} | حداکثر: {cfg('max')}\n\n"
-            "✍️ لطفاً مقدار مورد نظر را ارسال فرمایید:", parse_mode="HTML", reply_markup=CANCEL)
+            "✍️ لطفاً مقدار مورد نظر را ارسال فرمایید:", parse_mode="HTML", reply_markup=AMOUNT_KEYS)
     await reply(HOME_TEXT, reply_markup=menu(uid))
 
 
@@ -661,6 +664,7 @@ def panel():
             [B("📊 گزارش فروش", "adm:stats", "success"),
              B("👛 موجودی ولت بات", "adm:wallet", "success")],
             [B("📢 کانال‌های عضویت اجباری", "adm:channels", "primary")],
+            [B("📣 پیام همگانی", "adm:broadcast", "success")],
             [B("🩺 استعلام وضعیت", "adm:health", "success")],
             HOME]
     return (f"⚙️ پنل ادمین {cfg('shop')}\n\n"
@@ -1237,21 +1241,92 @@ async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
             return await u.message.reply_text(
                 f"⚠️ لطفاً عددی بین {low} تا {high} ارسال فرمایید.", reply_markup=CANCEL)
         data["amount"] = amount
-        return await u.message.reply_text(ADDRESS_PROMPT, parse_mode="HTML", reply_markup=CANCEL)
+        return await u.message.reply_text(
+            ADDRESS_PROMPT, parse_mode="HTML", reply_markup=address_keys(uid))
     if "address" not in data:
         if not valid_address(msg):
             return await u.message.reply_text(
                 "❌ آدرس واردشده معتبر نیست.\nلطفاً آدرس صحیح ولت تون (TON) را ارسال فرمایید "
                 "(با UQ یا EQ آغاز می‌شود و ۴۸ کاراکتر است).", reply_markup=CANCEL)
         data["address"] = msg
-        return await u.message.reply_text(
-            "📝 در صورتی که کیف پول شما ممو (Memo / Comment) دارد، دقیقاً همان را ارسال فرمایید.\n"
-            "⚠️ برای واریز به صرافی‌ها معمولاً ممو الزامی است و بدون آن مبلغ از دست می‌رود.",
-            reply_markup=Kb([[B("🚫 ممو ندارم", "nomemo", "success")],
-                             [B("❌ انـصـراف", "m:home", "danger")]]))
+        return await ask_memo(u.message.reply_text)
     if len(msg) > 120:
         return await u.message.reply_text("⚠️ ممو بیش از حد طولانی است. لطفاً دوباره ارسال فرمایید.")
     await make_quote(u, c, msg)
+
+
+def saved_addresses(uid):
+    """سه آدرس آخری که کاربر با آن‌ها سفارش ثبت کرده."""
+    return db.execute("SELECT MAX(id),address FROM orders WHERE user=? "
+                      "GROUP BY address ORDER BY MAX(id) DESC LIMIT 3", (uid,)).fetchall()
+
+
+def address_keys(uid):
+    rows = [[Btn(f"👛 {address[:6]}...{address[-6:]}", callback_data=f"addr:{oid}")]
+            for oid, address in saved_addresses(uid)]
+    return Kb(rows + list(CANCEL.inline_keyboard))
+
+
+async def ask_memo(reply):
+    await reply(
+        "📝 در صورتی که کیف پول شما ممو (Memo / Comment) دارد، دقیقاً همان را ارسال فرمایید.\n"
+        "⚠️ برای واریز به صرافی‌ها معمولاً ممو الزامی است و بدون آن مبلغ از دست می‌رود.",
+        reply_markup=Kb([[B("🚫 ممو ندارم", "nomemo", "success")],
+                         [B("❌ انـصـراف", "m:home", "danger")]]))
+
+
+async def saved_address(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q, data = u.callback_query, c.user_data
+    await q.answer()
+    if "amount" not in data or "address" in data:
+        return
+    row = db.execute("SELECT address FROM orders WHERE id=? AND user=?",
+                     (int(q.data.split(":")[1]), q.from_user.id)).fetchone()
+    if not row:
+        return
+    data["address"] = row[0]
+    reply = u.effective_message.reply_text
+    await reply(f"👛 آدرس انتخابی:\n<code>{esc(row[0])}</code>", parse_mode="HTML")
+    await ask_memo(reply)
+
+
+def affordable(money, unit_price):
+    """بیشترین تونی که با این موجودی می‌شود خرید (با احتساب رند فاکتور)."""
+    usable = max(money, 0) // ROUND_STEP * ROUND_STEP
+    amount = (Decimal(usable) / unit_price).quantize(Decimal("0.01"), rounding="ROUND_DOWN")
+    return min(amount, Decimal(cfg("max")))
+
+
+async def amount_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q, data = u.callback_query, c.user_data
+    await q.answer()
+    uid, reply = q.from_user.id, u.effective_message.reply_text
+    if "buy" not in data or "amount" in data:  # دکمه‌ی پیام قدیمی
+        return
+    now = await price()
+    if not now:
+        return await reply(f"⛔️ در حال حاضر فروش غیرفعال است.\n📞 پشتیبانی: {cfg('support')}")
+    money, low = balance(uid), Decimal(cfg("min"))
+    parts = q.data.split(":")
+    if parts[1] == "calc":
+        amount = affordable(money, now)
+        if amount < low:
+            return await reply(
+                f"👛 موجودی شما: {money:,} تومان\n"
+                f"⚠️ برای حداقل خرید ({low} تون) حدود {round_up(low * now):,} تومان لازم است.",
+                reply_markup=Kb([[B("➕ شارژ کیف پول", "w:charge", "success")], *CANCEL.inline_keyboard]))
+        return await reply(
+            f"👛 موجودی شما: <b>{money:,}</b> تومان\n"
+            f"💰 قیمت هر تون: <b>{now:,}</b> تومان\n\n"
+            f"💎 می‌توانید <b>{amount}</b> تون بخرید.\n\n"
+            "یا مقدار دیگری ارسال فرمایید.", parse_mode="HTML",
+            reply_markup=Kb([[B(f"✅ خرید {amount} تون", f"amt:buy:{amount}", "success")],
+                             *CANCEL.inline_keyboard]))
+    amount = Decimal(parts[2])
+    if not low <= amount <= Decimal(cfg("max")):
+        return
+    data["amount"] = amount
+    await reply(ADDRESS_PROMPT, parse_mode="HTML", reply_markup=address_keys(uid))
 
 
 async def no_memo(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -1771,6 +1846,8 @@ def main():
     app.add_handler(CallbackQueryHandler(
         quote_button, pattern=r"^q:(ok|cancel|code|back|nocode|drop)$"))
     app.add_handler(CallbackQueryHandler(delete_discount, pattern=r"^del:[A-Z0-9_-]+$"))
+    app.add_handler(CallbackQueryHandler(saved_address, pattern=r"^addr:\d+$"))
+    app.add_handler(CallbackQueryHandler(amount_button, pattern=r"^amt:(calc|buy:[0-9.]+)$"))
     app.add_handler(CallbackQueryHandler(no_memo, pattern=r"^nomemo$"))
     app.add_handler(CallbackQueryHandler(
         decide, pattern=r"^(ok|no|done|ask|again):\d+$", block=False))
