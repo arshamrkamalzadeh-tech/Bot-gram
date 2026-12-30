@@ -267,6 +267,8 @@ def table(title, rows, head=None):
 async def show_quote(u, c):
     """پیش‌فاکتور برای بررسی نهایی کاربر."""
     d = c.user_data
+    if time.time() - d["at"] > int(cfg("quote")) * 60:  # ساعت قفل قیمت گذشته
+        return await make_quote(u, c, d["memo"])
     off = d.get("off", 0)
     rows = [["💎 مقدار خرید", f"{d['amount']} تون"],
             ["📝 ممو", esc(d["memo"] or "ندارد")],
@@ -1263,7 +1265,7 @@ def saved_addresses(uid):
 
 def address_keys(uid):
     rows = [[Btn(f"👛 {address[:6]}...{address[-6:]}", callback_data=f"addr:{oid}")]
-            for oid, address in saved_addresses(uid)]
+            for oid, address in saved_addresses(uid) if valid_address(address)]
     return Kb(rows + list(CANCEL.inline_keyboard))
 
 
@@ -1805,6 +1807,9 @@ async def send_ton(c, oid, user, amount, address, previous):
 
 async def on_error(u, c: ContextTypes.DEFAULT_TYPE):
     logging.error("unhandled error", exc_info=c.error)
+    chat = getattr(u, "effective_chat", None)
+    if chat and chat.type == "private":  # کاربر بی‌جواب نماند
+        await tell(c.bot, chat.id, "⚠️ مشکلی پیش آمد. لطفاً کمی بعد دوباره تلاش کنید.")
 
 
 async def post_init(app: Application):
@@ -1847,7 +1852,7 @@ def main():
         quote_button, pattern=r"^q:(ok|cancel|code|back|nocode|drop)$"))
     app.add_handler(CallbackQueryHandler(delete_discount, pattern=r"^del:[A-Z0-9_-]+$"))
     app.add_handler(CallbackQueryHandler(saved_address, pattern=r"^addr:\d+$"))
-    app.add_handler(CallbackQueryHandler(amount_button, pattern=r"^amt:(calc|buy:[0-9.]+)$"))
+    app.add_handler(CallbackQueryHandler(amount_button, pattern=r"^amt:(calc|buy:\d{1,6}(\.\d{1,2})?)$"))
     app.add_handler(CallbackQueryHandler(no_memo, pattern=r"^nomemo$"))
     app.add_handler(CallbackQueryHandler(
         decide, pattern=r"^(ok|no|done|ask|again):\d+$", block=False))
