@@ -398,10 +398,117 @@ def stretch(text):
                   "\\1ـ", text)
 
 
+# ---------- اسم دکمه‌ها (قابل تغییر از پنل ادمین) ----------
+BUTTONS = {  # کلید: اسم پیش‌فرض
+    "shop": "🛒 خرید محصول",
+    "charge": "➕ افزایش موجودی",
+    "wallet": "👛 حساب کاربری",
+    "support": "📞 پشتیبانی",
+    "admin": "⚙️ پنل ادمین",
+    "home": "🔙 برگشت",
+    "cancel": "❌ انصراف",
+    "calc": "🧮 محاسبه با موجودی من",
+    "confirm": "✅ تأیید",
+    "cancelbuy": "❌ لغو خرید",
+    "addcode": "🎟 اعمال کد تخفیف",
+    "delcode": "🗑 حذف کد تخفیف",
+    "tofactor": "🔙 بازگشت به فاکتور",
+    "nomemo": "🚫 ممو ندارم",
+    "topup": "➕ شارژ کیف پول",
+    "back": "↩️ بازگشت",
+    "tomenu": "🏠 به منو",
+    "copycard": "💳 کپی شماره کارت",
+    "verify": "🔐 احراز هویت",
+    "sharephone": "📱 اشتراک شماره‌ی من",
+    "cancelverify": "❌ انصراف از احراز هویت",
+    "direct": "👤 ارتباط مستقیم",
+    "indirect": "✉️ ارتباط غیرمستقیم",
+    "sendmsg": "✉️ ارسال پیام",
+    "joined": "✅ عضو شدم",
+    "viewtx": "🔎 مشاهده تراکنش",
+    "viewwallet": "👛 مشاهده کیف پول",
+}
+REPLY_KEYS = ("shop", "charge", "wallet", "support", "admin", "cancelverify")
+
+
+def plain(label):
+    """اسم دکمه بدون کشیدگی، برای مقایسه."""
+    return label.replace("ـ", "")
+
+
+BUTTON_KEYS = {plain(label): key for key, label in BUTTONS.items()}
+
+
+def button_name(key):
+    """اسم فعلی دکمه؛ اسم دلخواه ادمین بدون تغییر نمایش داده می‌شود."""
+    return cfg(f"btn_{key}") or stretch(BUTTONS[key])
+
+
+def shown(label):
+    key = BUTTON_KEYS.get(plain(label))
+    return button_name(key) if key else stretch(label)
+
+
+def reply_key(value):
+    """متن دکمه‌ی پایین صفحه ← کلید آن (اسم فعلی، پیش‌فرض یا قدیمی)."""
+    for key in REPLY_KEYS:
+        if value == button_name(key):
+            return key
+    key = BUTTON_KEYS.get(plain(value))
+    if key not in REPLY_KEYS:
+        key = json.loads(cfg("oldnames") or "{}").get(value)
+    if plain(value) == "👛 کیف پول":  # کیبورد نسخه‌ی قبلی
+        key = "wallet"
+    return key if key in REPLY_KEYS else None
+
+
+class ReplyButton(filters.MessageFilter):
+    def __init__(self, *keys):
+        super().__init__()
+        self.keys = keys
+
+    def filter(self, message):
+        return reply_key(message.text or "") in self.keys
+
+
+def set_button_name(key, value):
+    """value خالی یعنی برگشت به پیش‌فرض."""
+    old = json.loads(cfg("oldnames") or "{}")
+    old[button_name(key)] = key  # کیبورد قبلی کاربرها هنوز کار کند
+    save("oldnames", json.dumps(old, ensure_ascii=False))
+    save(f"btn_{key}", value)
+
+
+def button_list():
+    keys = [Btn(button_name(key), callback_data=f"adm:btn_{key}") for key in BUTTONS]
+    rows = [keys[i:i + 2] for i in range(0, len(keys), 2)]
+    return "✏️ اسم کدام دکمه را عوض می‌کنی؟", Kb(rows + [BACK])
+
+
+async def set_button(u: Update, c: ContextTypes.DEFAULT_TYPE, value):
+    key = c.user_data["edit"].partition("_")[2]
+    value = value.strip()
+    taken = any(plain(value) == plain(name) for other in BUTTONS if other != key
+                for name in (button_name(other), BUTTONS[other]))
+    if not value or len(value) > 40 or "\n" in value or value.startswith("/") or taken:
+        return await u.message.reply_text(
+            "❌ اسم نامعتبر یا تکراری است (حداکثر ۴۰ کاراکتر، یک خط). دوباره بفرست.",
+            reply_markup=Kb([[B("❌ لغو", "m:admin", "danger")]]))
+    set_button_name(key, value)
+    c.user_data.clear()
+    body, keys = button_list()
+    await u.message.reply_text("ذخیره شد ✅\n\n" + body, reply_markup=keys)
+    await u.message.reply_text("⌨️ منوی پایین به‌روز شد.", reply_markup=menu(ADMIN))
+
+
+def editing_button(u, c):
+    return u.effective_user.id == ADMIN and c.user_data.get("edit", "").startswith("btn_")
+
+
 def B(label, data=None, style=None, url=None, copy=None):
     """دکمه‌ی شیشه‌ای رنگی: success سبز، primary آبی، danger قرمز."""
     if not str(data).startswith(("adm:", "del:")):
-        label = stretch(label)
+        label = shown(label)
     extra = {}
     if style:
         extra["style"] = style
@@ -551,24 +658,15 @@ async def show_order(bot, oid):
         logging.exception("could not show order %s to admin; use admin panel", oid)
 
 
-MENU = {stretch(label): (key, style) for label, key, style in (
-    ("🛒 خـریـد مـحـصـول", "shop", "success"),
-    ("👛 حـسـاب کـاربـری", "wallet", "primary"),
-    ("➕ افـزایـش مـوجـودی", "charge", "primary"),
-    ("📞 پـشـتـیـبـانـی", "support", "danger"),
-    ("⚙️ پـنـل ادمـیـن", "admin", None))}
-# کیبورد قدیمی کاربرها هنوز کار کند
-OLD_MENU = {stretch("👛 کیف پول"): "wallet"}
-CANCEL_VERIFY = "❌ انصراف از احراز هویت"
-
-
 def KB(label, style=None, **kw):
     """دکمه‌ی کیبورد پایین صفحه."""
-    return KeyboardButton(label, api_kwargs={"style": style} if style else None, **kw)
+    return KeyboardButton(shown(label), api_kwargs={"style": style} if style else None, **kw)
 
 
 def menu(uid):
-    btn = {key: KB(label, style) for label, (key, style) in MENU.items()}
+    styles = {"shop": "success", "charge": "primary", "wallet": "primary",
+              "support": "danger", "admin": None}
+    btn = {key: KB(BUTTONS[key], style) for key, style in styles.items()}
     rows = [[btn["shop"]],
             [btn["charge"], btn["wallet"]],  # چپ، راست
             [btn["support"]]]
@@ -577,9 +675,19 @@ def menu(uid):
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
-HOME = [B("🔙 بــرگـشـت", "m:home")]
-CANCEL = Kb([[B("❌ انـصـراف", "m:home", "danger")]])
-AMOUNT_KEYS = Kb([[B("🧮 محاسبه با موجودی من", "amt:calc", "primary")], *CANCEL.inline_keyboard])
+def home_row():
+    return [B("🔙 برگشت", "m:home")]
+
+
+def cancel_keys():
+    return Kb([[B("❌ انصراف", "m:home", "danger")]])
+
+
+def amount_keys():
+    return Kb([[B("🧮 محاسبه با موجودی من", "amt:calc", "primary")],
+               *cancel_keys().inline_keyboard])
+
+
 HOME_TEXT = ("🛒 وقتشه محصولت رو انتخاب کنی !\n\n"
              "🚀 تمامی سفارشات با بالاترین سرعت و همراه با پشتیبانی کامل انجام می‌شن "
              "تا تجربه‌ای مطمئن و بی‌دغدغه داشته باشی !\n\n"
@@ -609,8 +717,9 @@ async def menu_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 async def menu_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     """دکمه‌های کیبورد اصلی."""
-    text = u.message.text
-    key = OLD_MENU[text] if text in OLD_MENU else MENU[text][0]
+    if editing_button(u, c):
+        return await set_button(u, c, u.message.text)
+    key = reply_key(u.message.text)
     if key == "charge":
         c.user_data.clear()
         return await start_charge(u, c)
@@ -634,22 +743,18 @@ async def open_menu(u: Update, c: ContextTypes.DEFAULT_TYPE, key):
             "📞 <b>لطفاً یکی از گزینه‌های زیر را برای ارتباط با پشتیبانی انتخاب کنید</b> 👇",
             parse_mode="HTML", reply_markup=Kb([
                 [B("👤 ارتباط مستقیم", url=link, style="primary"),
-                 B("✉️ ارتباط غیرمستقیم", "s:write", "primary")], HOME]))
-    if key == "shop":
-        return await reply(
-            "💎 <b>خرید رمز ارز</b>\n\n🔻 لطفاً ارز مورد نظر را انتخاب فرمایید:", parse_mode="HTML",
-            reply_markup=Kb([[B("💎 خـریـد ارز تـون (GRAM)", "m:buy", "primary")], HOME]))
-    if key == "buy":
+                 B("✉️ ارتباط غیرمستقیم", "s:write", "primary")], home_row()]))
+    if key in ("shop", "buy"):
         now = await price()
         if not now:
             return await reply(f"⛔️ در حال حاضر فروش غیرفعال است.\n📞 پشتیبانی: {cfg('support')}",
-                               reply_markup=Kb([HOME]))
+                               reply_markup=Kb([home_row()]))
         c.user_data["buy"] = True
         return await reply(
             f"💎 <b>تون‌کوین (GRAM) — کیف پول شخصی</b>\n\n"
             f"💰 قیمت هر واحد: <b>{now:,}</b> تومان\n"
             f"🔢 حداقل: {cfg('min')} | حداکثر: {cfg('max')}\n\n"
-            "✍️ لطفاً مقدار مورد نظر را ارسال فرمایید:", parse_mode="HTML", reply_markup=AMOUNT_KEYS)
+            "✍️ لطفاً مقدار مورد نظر را ارسال فرمایید:", parse_mode="HTML", reply_markup=amount_keys())
     await reply(HOME_TEXT, reply_markup=menu(uid))
 
 
@@ -668,8 +773,9 @@ def panel():
              B("👛 موجودی ولت بات", "adm:wallet", "success")],
             [B("📢 کانال‌های عضویت اجباری", "adm:channels", "primary")],
             [B("📣 پیام همگانی", "adm:broadcast", "success")],
+            [B("✏️ اسم دکمه‌ها", "adm:buttons", "primary")],
             [B("🩺 استعلام وضعیت", "adm:health", "success")],
-            HOME]
+            home_row()]
     return (f"⚙️ پنل ادمین {cfg('shop')}\n\n"
             f"{'🟢' if sale else '🔴'} فروش: {'باز' if sale else 'بسته'}\n"
             f"{'🟢' if top else '🔴'} شارژ کیف پول: {'باز' if top else 'بسته'}"), Kb(keys)
@@ -818,6 +924,20 @@ async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     async def show(body, keys=None):
         await tell(c.bot, ADMIN, body, reply_markup=keys)
 
+    if key == "buttons":
+        return await show(*button_list())
+    if key.startswith("btnreset_"):
+        set_button_name(key.partition("_")[2], "")
+        await show("↩️ اسم پیش‌فرض برگشت.", menu(ADMIN))
+        return await show(*button_list())
+    if key.startswith("btn_"):
+        name = key.partition("_")[2]
+        if name not in BUTTONS:
+            return
+        c.user_data["edit"] = key
+        return await show(
+            f"✏️ اسم فعلی: {button_name(name)}\nاسم جدید را بفرست (ایموجی هم می‌شود).",
+            Kb([[B("↩️ اسم پیش‌فرض", f"adm:btnreset_{name}")], *cancel.inline_keyboard]))
     if key == "discounts":
         return await show_discounts(c.bot)
     if key == "health":
@@ -1211,6 +1331,8 @@ async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return
     msg, data = u.message.text.strip(), c.user_data
     uid = u.effective_user.id
+    if editing_button(u, c):
+        return await set_button(u, c, msg)
     if uid == ADMIN and data.get("edit") == "discount":
         return await add_discount(u, c, msg)
     if uid == ADMIN and data.get("edit") in ("finduser", "adjust", "broadcast"):
@@ -1243,7 +1365,7 @@ async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 raise InvalidOperation
         except InvalidOperation:
             return await u.message.reply_text(
-                f"⚠️ لطفاً عددی بین {low} تا {high} ارسال فرمایید.", reply_markup=CANCEL)
+                f"⚠️ لطفاً عددی بین {low} تا {high} ارسال فرمایید.", reply_markup=cancel_keys())
         data["amount"] = amount
         return await u.message.reply_text(
             ADDRESS_PROMPT, parse_mode="HTML", reply_markup=address_keys(uid))
@@ -1251,7 +1373,7 @@ async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if not valid_address(msg):
             return await u.message.reply_text(
                 "❌ آدرس واردشده معتبر نیست.\nلطفاً آدرس صحیح ولت تون (TON) را ارسال فرمایید "
-                "(با UQ یا EQ آغاز می‌شود و ۴۸ کاراکتر است).", reply_markup=CANCEL)
+                "(با UQ یا EQ آغاز می‌شود و ۴۸ کاراکتر است).", reply_markup=cancel_keys())
         data["address"] = msg
         return await ask_memo(u.message.reply_text)
     if len(msg) > 120:
@@ -1268,7 +1390,7 @@ def saved_addresses(uid):
 def address_keys(uid):
     rows = [[Btn(f"👛 {address[:6]}...{address[-6:]}", callback_data=f"addr:{oid}")]
             for oid, address in saved_addresses(uid) if valid_address(address)]
-    return Kb(rows + list(CANCEL.inline_keyboard))
+    return Kb(rows + list(cancel_keys().inline_keyboard))
 
 
 async def ask_memo(reply):
@@ -1318,14 +1440,14 @@ async def amount_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
             return await reply(
                 f"👛 موجودی شما: {money:,} تومان\n"
                 f"⚠️ برای حداقل خرید ({low} تون) حدود {round_up(low * now):,} تومان لازم است.",
-                reply_markup=Kb([[B("➕ شارژ کیف پول", "w:charge", "success")], *CANCEL.inline_keyboard]))
+                reply_markup=Kb([[B("➕ شارژ کیف پول", "w:charge", "success")], *cancel_keys().inline_keyboard]))
         return await reply(
             f"👛 موجودی شما: <b>{money:,}</b> تومان\n"
             f"💰 قیمت هر تون: <b>{now:,}</b> تومان\n\n"
             f"💎 می‌توانید <b>{amount}</b> تون بخرید.\n\n"
             "یا مقدار دیگری ارسال فرمایید.", parse_mode="HTML",
             reply_markup=Kb([[B(f"✅ خرید {amount} تون", f"amt:buy:{amount}", "success")],
-                             *CANCEL.inline_keyboard]))
+                             *cancel_keys().inline_keyboard]))
     amount = Decimal(parts[2])
     if not low <= amount <= Decimal(cfg("max")):
         return
@@ -1426,7 +1548,7 @@ async def show_wallet(u: Update, c: ContextTypes.DEFAULT_TYPE):
     keys = [[B("➕ شارژ کیف پول", "w:charge", "success")]]
     if not verified:
         keys.append([B("🔐 احراز هویت", "w:verify", "primary")])
-    keys.append(HOME)
+    keys.append(home_row())
     await u.effective_message.reply_text(
         f"👛 <b>کیف پول شما</b>\n\n💰 موجودی: <b>{balance(uid):,}</b> تومان\n"
         f"🔐 احراز هویت: {'سطح ۱ ✅' if verified else 'انجام نشده'}\n"
@@ -1440,7 +1562,8 @@ async def contact(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return
     m, uid = u.message, u.effective_user.id
     if m.contact.user_id != uid:  # شماره‌ی شخص دیگر پذیرفته نمی‌شود
-        return await m.reply_text("❌ فقط شماره‌ی خودتان را با دکمه‌ی «اشتراک شماره‌ی من» بفرستید.")
+        return await m.reply_text(
+            f"❌ فقط شماره‌ی خودتان را با دکمه‌ی «{button_name('sharephone')}» بفرستید.")
     phone = iran_phone(m.contact.phone_number)
     if not phone:
         return await m.reply_text("❌ فقط شماره‌ی موبایل ایران (98+) قبول است.", reply_markup=menu(uid))
@@ -1451,6 +1574,8 @@ async def contact(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 async def cancel_verify(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if editing_button(u, c):
+        return await set_button(u, c, u.message.text)
     await u.message.reply_text("انصراف دادید.", reply_markup=menu(u.effective_user.id))
 
 
@@ -1467,12 +1592,12 @@ async def wallet_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
             return await reply("✅ احراز هویت سطح ۱ شما قبلاً انجام شده است.", reply_markup=menu(uid))
         return await reply(
             "🔐 <b>احراز هویت سطح ۱</b>\n\n"
-            "دکمه‌ی «اشتراک شماره‌ی من» در پایین صفحه را بزنید.\n"
+            f"دکمه‌ی «{esc(button_name('sharephone'))}» در پایین صفحه را بزنید.\n"
             "🇮🇷 فقط شماره‌ی ایران قبول است. شماره برای امنیت و جلوگیری از کلاهبرداری ذخیره می‌شود.\n"
             f"📈 سقف شارژ روزانه بعد از احراز: <b>{cap_text(int(cfg('daily1')))}</b>",
             parse_mode="HTML", reply_markup=ReplyKeyboardMarkup(
-                [[KB("📱 اشتراک شماره‌ی من", "success", request_contact=True)],
-                 [KB(CANCEL_VERIFY, "danger")]], resize_keyboard=True, one_time_keyboard=True))
+                [[KB(BUTTONS["sharephone"], "success", request_contact=True)],
+                 [KB(BUTTONS["cancelverify"], "danger")]], resize_keyboard=True, one_time_keyboard=True))
     if action == "drop":
         db.execute("UPDATE topups SET status='cancelled' WHERE user=? AND status='waiting'", (uid,))
         c.user_data.pop("topup", None)
@@ -1611,7 +1736,7 @@ async def support_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     else:
         c.user_data["support"] = True
         body = "✉️ پیام خود را بنویسید (متن، عکس، ویس یا فایل)."
-    await u.effective_message.reply_text(body, reply_markup=CANCEL)
+    await u.effective_message.reply_text(body, reply_markup=cancel_keys())
 
 
 async def relay(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -1869,8 +1994,8 @@ def main():
     app.add_handler(CallbackQueryHandler(
         decide, pattern=r"^(ok|no|done|ask|again):\d+$", block=False))
     app.add_handler(CallbackQueryHandler(delete_channel, pattern=r"^chan:del:-?\d+$"))
-    app.add_handler(MessageHandler(private & filters.Text([*MENU, *OLD_MENU]), menu_text))
-    app.add_handler(MessageHandler(private & filters.Text([CANCEL_VERIFY]), cancel_verify))
+    app.add_handler(MessageHandler(private & ReplyButton("shop", "charge", "wallet", "support", "admin"), menu_text))
+    app.add_handler(MessageHandler(private & ReplyButton("cancelverify"), cancel_verify))
     app.add_handler(MessageHandler(private & filters.CONTACT, contact))
     app.add_handler(MessageHandler(
         private & (filters.PHOTO | filters.Document.IMAGE | filters.Document.PDF), receipt))
