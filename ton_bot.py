@@ -574,6 +574,12 @@ def menu(uid):
 
 HOME = [B("🔙 بــرگـشـت", "m:home")]
 CANCEL = Kb([[B("❌ انـصـراف", "m:home", "danger")]])
+HOME_TEXT = ("🛒 وقتشه محصولت رو انتخاب کنی !\n\n"
+             "🚀 تمامی سفارشات با بالاترین سرعت و همراه با پشتیبانی کامل انجام می‌شن "
+             "تا تجربه‌ای مطمئن و بی‌دغدغه داشته باشی !\n\n"
+             "🫶 از لیست زیر ، گزینه مورد نظرت رو انتخاب کن :")
+
+
 def welcome():
     if cfg("welcome"):
         return esc(cfg("welcome"))
@@ -638,7 +644,7 @@ async def open_menu(u: Update, c: ContextTypes.DEFAULT_TYPE, key):
             f"💰 قیمت هر واحد: <b>{now:,}</b> تومان\n"
             f"🔢 حداقل: {cfg('min')} | حداکثر: {cfg('max')}\n\n"
             "✍️ لطفاً مقدار مورد نظر را ارسال فرمایید:", parse_mode="HTML", reply_markup=CANCEL)
-    await reply(welcome(), parse_mode="HTML", reply_markup=menu(uid))
+    await reply(HOME_TEXT, reply_markup=menu(uid))
 
 
 BACK = [B("🔙 پنل ادمین", "m:admin")]
