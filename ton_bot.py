@@ -102,6 +102,7 @@ class TursoDB:
         url = url.strip().replace("libsql://", "https://", 1).rstrip("/")
         self.http = httpx.Client(
             base_url=url, timeout=10,
+            limits=httpx.Limits(keepalive_expiry=60),  # اتصال باز بماند
             headers={"Authorization": f"Bearer {token.strip()}"})
 
     def execute(self, sql, args=()):
@@ -875,6 +876,7 @@ async def admin_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if action in ("block", "unblock"):
         if int(target) != ADMIN:
             db.execute("UPDATE users SET blocked=? WHERE id=?", (int(action == "block"), int(target)))
+            seen.pop(int(target), None)
         return await show(*user_card(int(target)))
     if key == "wallet":
         try:
@@ -1648,23 +1650,33 @@ async def other_message(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- ذخیره‌ی مرحله‌ی گفتگو ----------
+saved = {}  # آخرین مرحله‌ی ذخیره‌شده‌ی هر کاربر
+seen = {}   # (نام، یوزرنیم، مسدود) تا هر پیام دیتابیس را صدا نزند
+
+
 def save_session(uid, data):
-    db.execute("INSERT OR REPLACE INTO sessions VALUES(?,?)",
-               (uid, json.dumps(data, default=str, ensure_ascii=False)))
+    value = json.dumps(data, default=str, ensure_ascii=False)
+    if saved.get(uid) != value:
+        db.execute("INSERT OR REPLACE INTO sessions VALUES(?,?)", (uid, value))
+        saved[uid] = value
 
 
 async def load_state(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if u.effective_user is None:
         return
     who = u.effective_user
-    db.execute("INSERT INTO users(id,name,username,created) VALUES(?,?,?,?) "
-               "ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username",
-               (who.id, who.full_name, who.username, time.time()))
-    if who.id != ADMIN and db.execute("SELECT blocked FROM users WHERE id=?", (who.id,)).fetchone()[0]:
+    info = seen.get(who.id)
+    if not info or info[:2] != (who.full_name, who.username):
+        db.execute("INSERT INTO users(id,name,username,created) VALUES(?,?,?,?) "
+                   "ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username",
+                   (who.id, who.full_name, who.username, time.time()))
+        blocked = db.execute("SELECT blocked FROM users WHERE id=?", (who.id,)).fetchone()[0]
+        info = seen[who.id] = (who.full_name, who.username, blocked)
+    if who.id != ADMIN and info[2]:
         if u.callback_query:
             await u.callback_query.answer("⛔️ دسترسی شما مسدود است.", show_alert=True)
         raise ApplicationHandlerStop
-    if not c.user_data:
+    if not c.user_data and who.id not in saved:  # فقط بعد از ری‌استارت
         restore_session(u, c)
     await require_join(u, c)
 
