@@ -589,19 +589,60 @@ async def tx_hash(message_hash):
     return None
 
 
+def jalali(stamp=None):
+    """تاریخ و ساعت شمسی به وقت تهران."""
+    t = time.gmtime((stamp or time.time()) + 12600)
+    gy, gm, gd = t.tm_year, t.tm_mon, t.tm_mday
+    y2 = gy + 1 if gm > 2 else gy
+    days = (355666 + 365 * gy + (y2 + 3) // 4 - (y2 + 99) // 100 + (y2 + 399) // 400 + gd
+            + (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)[gm - 1])
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    jm, jd = divmod(days, 31) if days < 186 else divmod(days - 186, 30)
+    jm += 1 if days < 186 else 7
+    return f"{jy}/{jm:02}/{jd + 1:02} {t.tm_hour:02}:{t.tm_min:02}:{t.tm_sec:02}"
+
+
+async def send_table(bot, chat, title, rows, notes=(), keys=None):
+    """پیام جدولی سفارش؛ خطای ارسال نباید روند سفارش را متوقف کند."""
+    rich = table(title, rows, ["📊 مشخصه", "📋 اطلاعات سفارش"]) if rows else ""
+    plain = [f"<b>{title}</b>"] + [f"{k}: {v}" for k, v in rows]
+    for heading, lines in notes:
+        rich += table(heading, [[line] for line in lines])
+        plain += ["", f"<b>{heading}</b>", *lines]
+    try:
+        await send_rich(bot, chat, rich, "\n".join(plain), keys or Kb([]))
+    except Exception:
+        logging.exception("order message to %s failed", chat)
+
+
+def order_rows(amount, address):
+    return [["⚜️ نوع خدمات", "💎 خرید ارز تون"],
+            ["🔢 مقدار", f"{esc(amount)} تون"],
+            ["🔗 آدرس ولت", f"<code>{esc(address)}</code>"]]
+
+
 async def notify_sent(bot, chat, oid, amount, address, tx, extra=""):
-    """رسید واریز با دکمه‌ی مشاهده‌ی تراکنش."""
+    """جدول تکمیل سفارش با دکمه‌ی مشاهده‌ی تراکنش."""
     if tx:
         link = B("🔎 مـشـاهـده تـراکـنـش", url=explorer(f"transaction/{tx}"), style="primary")
     else:
         link = B("👛 مـشـاهـده کـیـف پـول", url=explorer(address), style="primary")
-    body = (f"✅ <b>واریز موفق | {esc(cfg('shop'))}</b>\n━━━━━━━━━━━━━━━\n"
-            f"🧾 سفارش: <code>#{oid}</code>\n💎 مقدار: <b>{esc(amount)} GRAM</b>\n"
-            f"👛 مقصد:\n<code>{esc(address)}</code>\n")
-    if tx:
-        body += f"🔗 هش تراکنش:\n<code>{esc(tx)}</code>\n"
-    body += f"━━━━━━━━━━━━━━━\n{extra or 'از خرید شما ممنونیم 🌟'}"
-    await tell(bot, chat, body, parse_mode="HTML", reply_markup=Kb([[link]]))
+    paid = db.execute("SELECT toman FROM orders WHERE id=?", (oid,)).fetchone()[0]
+    rows = order_rows(amount, address) + [
+        ["💰 مبلغ پرداختی", f"{paid:,} تومان"],
+        ["💡 کد پیگیری", f"<code>{oid}</code>"],
+        ["🕓 زمان انجام", jalali()]]
+    last = ["🚀 ارز تون خریداری‌شده به ولت شما ارسال شد.", "از اعتماد و انتخاب شما سپاسگزاریم!"]
+    if extra:
+        last.append(extra)
+    await send_table(bot, chat, "✅ سفارش شما با موفقیت تکمیل شد! 🎉", rows,
+                     [("👏 پیام پایانی", last)], Kb([[link]]))
 
 
 def nano(amount):
@@ -1577,8 +1618,17 @@ async def create_order(u: Update, c: ContextTypes.DEFAULT_TYPE):
     data.clear()
     save_session(uid, data)
     await remove(c.bot, uid, screens.pop(uid, None))  # فاکتور
-    await reply(f"✅ سفارش #{oid} ثبت شد.\n💳 از کیف پول کسر شد: {total:,} تومان\n"
-                f"👛 موجودی: {balance(uid):,} تومان\n⏳ در حال ارسال...")
+    await send_table(
+        c.bot, uid, "✅ سفارش شما با موفقیت ثبت شد",
+        order_rows(amount, address) + [
+            ["💰 مبلغ پرداختی", f"{total:,} تومان"],
+            ["👛 موجودی باقیمانده", f"{balance(uid):,} تومان"],
+            ["💡 کد پیگیری", f"<code>{oid}</code>"],
+            ["🕓 زمان ثبت", jalali()]],
+        [("👏 پیام پایانی", ["سفارش شما ثبت شد و به‌زودی وضعیت آن اطلاع‌رسانی می‌شود.",
+                             "از اعتماد شما سپاسگزاریم."])])
+    await send_table(c.bot, uid, "⚠️ در حال پردازش سفارش شما...", order_rows(amount, address),
+                     [("⚡️ وضعیت", ["لطفاً چند لحظه صبر کنید..."])])
     c.application.create_task(send_ton(c, oid, uid, str(amount), address, "sending"))
 
 
