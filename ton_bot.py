@@ -571,7 +571,7 @@ def esc(value):
 
 
 def explorer(path):
-    return f"https://{'testnet.' if TESTNET else ''}tonviewer.com/{path}"
+    return f"https://{'testnet.' if TESTNET else ''}tonscan.org/{path}"
 
 
 async def tx_hash(message_hash):
@@ -630,15 +630,15 @@ def order_rows(amount, address):
 async def notify_sent(bot, chat, oid, amount, address, tx, extra=""):
     """جدول تکمیل سفارش با دکمه‌ی مشاهده‌ی تراکنش."""
     if tx:
-        link = B("🔎 مـشـاهـده تـراکـنـش", url=explorer(f"transaction/{tx}"), style="primary")
+        link = B("🔎 مـشـاهـده تـراکـنـش", url=explorer(f"tx/{tx}"), style="primary")
     else:
-        link = B("👛 مـشـاهـده کـیـف پـول", url=explorer(address), style="primary")
+        link = B("👛 مـشـاهـده کـیـف پـول", url=explorer(f"address/{address}"), style="primary")
     paid = db.execute("SELECT toman FROM orders WHERE id=?", (oid,)).fetchone()[0]
     rows = order_rows(amount, address) + [
         ["💰 مبلغ پرداختی", f"{paid:,} تومان"],
         ["💡 کد پیگیری", f"<code>{oid}</code>"],
         ["🕓 زمان انجام", jalali()]]
-    last = ["🚀 ارز تون خریداری‌شده به ولت شما ارسال شد.", "از اعتماد و انتخاب شما سپاسگزاریم!"]
+    last = ["🚀 سفارش شما با بالاترین سرعت پردازش شد و ارز تون خریداری‌شده به ولت شما ارسال شد.", "از اعتماد و انتخاب شما سپاسگزاریم!"]
     if extra:
         last.append(extra)
     await send_table(bot, chat, "✅ سفارش شما با موفقیت تکمیل شد! 🎉", rows,
@@ -735,7 +735,7 @@ async def show_order(bot, oid):
                f"💎 {amount} GRAM = {toman:,} تومان{discount_note(oid)}\n👛 {address}\n📝 ممو: {memo or 'ندارد'}\n\n")
     caption += ("⚠️ اول واریز را در حساب بانکی چک کن، نه فقط عکس."
                 if status == "review" else
-                "⚠️ قبل از هر کاری کیف پول را در Tonviewer چک کن.")
+                "⚠️ قبل از هر کاری کیف پول را در Tonscan چک کن.")
     caption = (caption + "\n\n" + risk_report(user))[:1024]  # سقف کپشن تلگرام
     markup = Kb(list(buttons(oid, status).inline_keyboard) + [profile_row(user)])
     try:
@@ -2078,7 +2078,7 @@ async def decide(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         return await tell(
             c.bot, ADMIN,
-            f"❓ #{oid}: مطمئنی در Tonviewer چنین تراکنشی نیست؟ ارسال دوباره‌ی اشتباه برنمی‌گردد.",
+            f"❓ #{oid}: مطمئنی در Tonscan چنین تراکنشی نیست؟ ارسال دوباره‌ی اشتباه برنمی‌گردد.",
             reply_markup=Kb([[B("🔁 بله، دوباره بفرست", f"again:{oid}", "danger")]]))
     new = {"ok": "sending", "again": "sending", "no": "rejected", "done": "sent"}[action]
     if not move(oid, status, new):
@@ -2125,7 +2125,7 @@ async def send_ton(c, oid, user, amount, address, previous):
             move(oid, "sending", "check")
             return await tell(
                 c.bot, ADMIN,
-                f"⚠️ خطا در سفارش #{oid}. شاید ارسال شده باشد؛ اول Tonviewer را چک کن.",
+                f"⚠️ خطا در سفارش #{oid}. شاید ارسال شده باشد؛ اول Tonscan را چک کن.",
                 reply_markup=buttons(oid, "check"))
         for attempt in range(3):  # تکرار این دستور بی‌خطر است
             try:
