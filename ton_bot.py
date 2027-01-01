@@ -301,12 +301,21 @@ async def send_rich(bot, chat, rich, fallback, markup):
         return (await bot.send_message(chat, fallback, parse_mode="HTML", reply_markup=markup)).message_id
 
 
+# تگ‌ها، کدها و موجودیت‌های HTML دست‌نخورده می‌مانند؛ عددها mono می‌شوند
+NUMBER = re.compile(r"(<code>.*?</code>|<[^>]*>|&#?\w+;)|(\d+(?:[,.:/٬٫-]\d+)*(?: \d{4})*)", re.S)
+
+
+def mono(text):
+    """هر عدد جداگانه <code> می‌شود تا با یک ضربه کپی شود."""
+    return NUMBER.sub(lambda m: m[1] or f"<code>{m[2]}</code>", str(text))
+
+
 def table(title, rows, head=None):
     out = f"<table bordered striped><caption>{title}</caption>"
     if head:
         out += "<tr>" + "".join(f"<th>{h}</th>" for h in head) + "</tr>"
     for row in rows:
-        out += "<tr>" + "".join(f'<td align="center">{v}</td>' for v in row) + "</tr>"
+        out += "<tr>" + "".join(f'<td align="center">{mono(v)}</td>' for v in row) + "</tr>"
     return out + "</table>"
 
 
@@ -608,6 +617,13 @@ def jalali(stamp=None):
     return f"{jy}/{jm:02}/{jd + 1:02} {t.tm_hour:02}:{t.tm_min:02}:{t.tm_sec:02}"
 
 
+def duration(seconds):
+    minutes, sec = divmod(max(1, round(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    parts = [(hours, "ساعت"), (minutes, "دقیقه"), (sec, "ثانیه")]
+    return " و ".join(f"{n} {unit}" for n, unit in parts if n)
+
+
 async def send_table(bot, chat, title, rows, notes=(), keys=None):
     """پیام جدولی سفارش؛ خطای ارسال نباید روند سفارش را متوقف کند."""
     rich = table(title, rows, ["📊 مشخصه", "📋 اطلاعات سفارش"]) if rows else ""
@@ -633,11 +649,14 @@ async def notify_sent(bot, chat, oid, amount, address, tx, extra=""):
         link = B("🔎 مـشـاهـده تـراکـنـش", url=explorer(f"tx/{tx}"), style="primary")
     else:
         link = B("👛 مـشـاهـده کـیـف پـول", url=explorer(f"address/{address}"), style="primary")
-    paid = db.execute("SELECT toman FROM orders WHERE id=?", (oid,)).fetchone()[0]
+    paid, created = db.execute("SELECT toman,created FROM orders WHERE id=?", (oid,)).fetchone()
+    done = time.time() - 1  # نمایش ساعت انجام یک ثانیه عقب‌تر
     rows = order_rows(amount, address) + [
         ["💰 مبلغ پرداختی", f"{paid:,} تومان"],
         ["💡 کد پیگیری", f"<code>{oid}</code>"],
-        ["🕓 زمان انجام", jalali()]]
+        ["🕓 زمان انجام", jalali(done)]]
+    if created:
+        rows.append(["⏱ مدت انجام سفارش", duration(done - created)])
     last = ["🚀 سفارش شما با بالاترین سرعت پردازش شد و ارز تون خریداری‌شده به ولت شما ارسال شد.", "از اعتماد و انتخاب شما سپاسگزاریم!"]
     if extra:
         last.append(extra)
